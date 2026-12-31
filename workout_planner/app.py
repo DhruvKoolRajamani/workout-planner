@@ -11,6 +11,7 @@ from .client import Intervals
 from .config import athlete_config, athlete_today, credentials, default_athlete
 from .models import FatigueTest, Session, SportSettings
 from .strength import LiftBook, results
+from .sync import RESULTS
 
 
 def venue(w, indoor, why, speed):
@@ -158,7 +159,7 @@ class App:
         for s in sessions:
             if s.workout.kind.startswith("gym_") and (done := results(self.book, s.day)):
                 s.logged = True
-                s.workout.description += "\n\nWHAT I DID\n" + "\n".join(done)
+                s.workout.description += RESULTS + "\n".join(done)
                 finished.append((s, s.workout))
         notes = list(self.growth_notes)
         light = lambda s: lib.strength(s.workout.kind.removeprefix("gym_"), "recovery", self.book, s.day)

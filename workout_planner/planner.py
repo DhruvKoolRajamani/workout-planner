@@ -176,12 +176,16 @@ def own_weeks(first, monday, run, ride, can_run, race_day=None):
 
 FOCUS = {"Build": ("threshold", "vo2_4x4", "tempo_long"), "Peak": ("sharpen",)}
 BASE = ("strides", "tempo_short", "vo2_1min")
-# The key run by the next running race: from ten weeks out, in the last weeks, and in the taper. Mostly threshold first, then race pace
-# and VO2 max: in Filipas 2022 that order (pyramidal, then polarised) did better than either kind alone or the reverse.
-TOWARDS = {"5k": (("threshold", "vo2_1min"), ("vo2_4x4", "vo2_1min"), "vo2_1min"),
-           "10k": (("threshold", "vo2_4x4"), ("vo2_4x4", "threshold"), "vo2_1min"),
-           "half": (("threshold", "vo2_4x4", "tempo_long"), ("half_10", "vo2_4x4", "half_20", "threshold"), "half_10"),
-           "marathon": (("threshold", "vo2_4x4", "tempo_long"), ("mp", "threshold"), "sharpen")}
+# With a running race ahead, far out: hills (strength at speed), then VO2 max in repeats of 3 minutes or more, 15 minutes in total.
+# Those raise VO2 max most (Wen 2019, Helgerud 2007); six weeks of hard hill repeats made runners about 2% faster over 5 km (Barnes 2013).
+FAR = ("hills", "vo2", "tempo_short", "vo2_4x4")
+SOON = ("vo2", "hills", "threshold", "vo2_4x4", "threshold_long")            # by week, from ten weeks out
+# The key run by the next running race: from ten weeks out, in the last weeks, and in the taper. Threshold and VO2 max first, then race
+# pace: in Filipas 2022 that order (pyramidal, then polarised) did better than either kind alone or the reverse.
+TOWARDS = {"5k": (("hills", "threshold", "vo2", "speed_30s"), ("vo2_4x4", "vo2_1min"), "vo2_1min"),
+           "10k": (SOON, ("vo2_4x4", "threshold"), "vo2_1min"),
+           "half": (SOON, ("half_10", "vo2_4x4", "half_20", "threshold"), "half_10"),
+           "marathon": (SOON, ("hills", "mp", "threshold", "mp", "vo2_4x4"), "sharpen")}
 LATE = {"5k": 4, "10k": 4, "half": 5, "marathon": 7}
 LONGEST = {"5k": 10, "10k": 12, "half": 13, "marathon": 18}       # long run, miles
 # Its share of the week's running. On three or four runs a week, a half or marathon needs a large one: longer long runs went with
@@ -213,22 +217,24 @@ def derive(weeks, races, speed):
         elif left == 1 and max(w.run_target, w.ride_target) >= 70:
             focus = TOWARDS[goal.kind][2]
         elif w.recovery or max(w.run_target, w.ride_target) < 110:
-            focus = "strides"
+            focus = "hill_sprints" if goal and w.recovery and n > 2 and w.run_target >= 110 else "strides"
         else:
             late = left <= 10 and left <= LATE[goal.kind]
-            options = TOWARDS[goal.kind][late] if left <= 10 else BASE if goal else FOCUS.get(w.phase, BASE)
-            if options == BASE and n < 2:                # the first two weeks open gently
-                options = BASE[:1]
-            focus, hard = options[(-left if late else hard) % len(options)], hard + 1
+            options = TOWARDS[goal.kind][late] if left <= 10 else FAR if goal else FOCUS.get(w.phase, BASE)
+            if n < 2 and options in (BASE, FAR):         # the first two weeks open gently
+                focus = "strides"
+            else:
+                focus, hard = options[(-left if late else 10 - left if left <= 10 else hard) % len(options)], hard + 1
         riding = any(r.sport == "Ride" and 1 <= until(r) <= 8 for r in races)
         vo2_ride = (w.ride_target >= 110 and not w.recovery and left > 1
-                    and (w.phase == "Build" and focus == "threshold" or riding and focus in ("strides", "tempo_short", "threshold")))
+                    and (w.phase == "Build" and focus == "threshold" or riding and focus in ("strides", "tempo_short", "threshold", "hills")))
         mp = 0
         if goal and goal.kind == "marathon" and 3 <= left <= 9 and not w.recovery and focus not in ("mp", "race") and miles >= 10:
             mp = round(0.35 * miles)
         stage = ("recovery" if w.recovery else "taper" if w.phase == "Peak" or 0 in near else
-                 "maintain" if w.phase == "Build" else "volume" if n < 6 else "strength")
-        out[w.start] = ProgramWeek(share=w.run_target / w.target, miles=miles, mp=mp, focus=focus, vo2_ride=vo2_ride, stage=stage,
+                 "maintain" if w.phase == "Build" else "volume" if n % 14 < 6 else "strength" if n % 14 < 9 else "heavy")
+        strides = 4 if goal and n > 1 and not w.recovery and focus != "race" and w.run_target >= 130 else 0
+        out[w.start] = ProgramWeek(share=w.run_target / w.target, miles=miles, mp=mp, focus=focus, vo2_ride=vo2_ride, stage=stage, strides=strides,
                                    long_ride=riding and not vo2_ride)
     return out
 
@@ -238,6 +244,12 @@ def generate(plan, cfg, speed, start, book=None):
     for week in plan.weeks:
         out += [s for s in _week(week, plan, cfg, speed, book) if s.day >= start]
     around_races(out, [*plan.races.values(), *plan.small], speed)
+    best = None                                  # a long run that made way for a race must not turn the next one into a jump
+    for s in sorted((s for s in out if s.workout.kind == "long_run"), key=lambda s: s.day):
+        miles = s.workout.km * 1000 / lib.MILE
+        if best and miles > best + 1.6:
+            s.workout = lib.long_run(speed, round((best + 1.5) * 2) / 2)
+        best = max(best or 0, s.workout.km * 1000 / lib.MILE)
     return spare(out, plan, cfg.avoid, speed, book)
 
 
@@ -254,6 +266,8 @@ def around_races(sessions, races, speed):
             left, w = (r.day - s.day).days, s.workout
             if w.hard and -after <= left <= before:
                 s.workout = lib.easy_run(speed, 30) if w.sport == "Run" else lib.ride(40)
+            elif w.kind == "easy_run" and len(w.blocks) > 1 and -after <= left < 0:       # no sprints on tired legs either
+                s.workout = lib.easy_run(speed, w.minutes)
             elif w.kind == "long_run" and r.priority != "C" and 0 < left <= (9 if r == key or r.priority == "A" else 4):
                 s.workout = lib.long_run(speed, max(3, round(w.km * 1000 / lib.MILE * 0.65)))
             elif w.kind == "gym_legs" and 0 < left <= (2 if r.priority == "C" else 4):
@@ -305,7 +319,11 @@ def _week(week, season, cfg, speed, book):
         return out
     per_min = 0.795**2 * 100 / 60
     strides_min = max(20, min(40, 0.3 * week.run_target / per_min))
-    quality = lib.easy_run(speed, strides_min, strides=6 if strides_min >= 30 else 4) if focus == "strides" else lib.quality_run(speed, focus)
+    if focus in ("strides", "hill_sprints"):
+        n = 6 if strides_min >= 30 else 4
+        quality = lib.easy_run(speed, strides_min, **({"strides": n} if focus == "strides" else {"hills": n}))
+    else:
+        quality = lib.quality_run(speed, focus)
     long = lib.long_run(speed, miles, mp)
     as_written = plan.profile == "as_written"
     run_goal = week.run_target
@@ -320,7 +338,7 @@ def _week(week, season, cfg, speed, book):
     extra = (number >= 6 and not week.recovery and week.phase != "Peak" and remaining / per_min >= 50)
     minutes = max(25, min(60, remaining / per_min / (2 if extra else 1)))
     if remaining / per_min >= 15 or not as_written and miles >= 8:      # a long run needs more than one other run beside it
-        add(at("easy"), "run", lib.easy_run(speed, minutes))
+        add(at("easy"), "run", lib.easy_run(speed, minutes, strides=row.strides))
     if extra:
         add(at("extra_easy"), "run", lib.easy_run(speed, minutes))
     gym("push")
@@ -368,7 +386,7 @@ def _race_week(week, season, speed, book, at, add, gym):
 
 def _ride_week(week, focus, limit, number, at, add, gym):
     """A week without running: one hard ride, a long one and an easy one."""
-    if focus in ("strides", "tempo_short"):
+    if focus in ("strides", "hill_sprints", "tempo_short"):
         first = lib.ride(60, tempo=focus == "tempo_short")
     else:
         first = lib.threshold_ride() if focus in ("threshold", "tempo_long", "sharpen") else lib.vo2_ride()

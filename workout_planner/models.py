@@ -243,6 +243,7 @@ class State(Record):
     lifts: list[LiftLog] = []
     sick: list[Illness] = []
     pushed: Keyed[Pushed] = {}
+    linked: Keyed[Date] = {}                    # planned gym sessions moved to the day their results were logged: where they were
     tests: list[str] = []                       # sessions the athlete added a fatigue test to
 
 
@@ -255,6 +256,7 @@ class ProgramWeek(Frozen):
     focus: str                                  # the key run
     vo2_ride: bool                              # is the short ride a hard one?
     stage: Stage                                # gym block
+    strides: int = 0                            # short fast strides at the end of the easy run
     long_ride: bool = False                     # a cycling race is near: put most of the riding into one ride
 
 
@@ -268,7 +270,7 @@ class GymStage(Frozen):
 
 class GymSession(Frozen):
     name: str
-    exercises: tuple[str, ...]
+    exercises: tuple[tuple[str, ...], ...]      # one place per movement, with the exercises that take turns in it
     minutes: int
 
 
@@ -280,6 +282,18 @@ class Accessory(Frozen):
     start: Num | None                           # lb; 0 = bodyweight, None = not known yet, pick by effort
     inc: Num
     unit: str = ""
+    hold: bool = False                          # held for seconds instead of repeated
+
+
+class LiftGoal(Frozen):
+    """What to do for one exercise on a given day."""
+    sets: int
+    lo: int
+    hi: int
+    weight: Num | None
+    step: Num                                   # the usual increase
+    unit: str = ""
+    hold: bool = False
 
 
 class Race(Frozen):
@@ -572,6 +586,7 @@ class DayWeather(Frozen):
 
 class LiftView(Frozen):
     label: str
+    group: str
     next: str
 
 
@@ -651,11 +666,13 @@ class CalendarView(Frozen):
 
 class GymLine(Frozen):
     exercise: str
+    label: str
+    group: str
     text: str
-    logged: LiftLog | None
-    sets: int
-    reps: int
-    weight: Num | None
+    logged: LiftLog | None                      # that day
+    last: LiftLog | None                        # the time before
+    goal: LiftGoal
+    planned: bool                               # part of the session, not added by the athlete
 
 
 class SeasonWeek(Frozen):

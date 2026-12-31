@@ -68,7 +68,8 @@ fitter or tired; only the FTP and threshold tests are meant for resetting zones.
 - **Your picks** (marked `*`) are not trimmed to fit the week; other sessions are.
 - **Your calendar edits win:** events you change or delete in Intervals.icu are left alone.
 - **Weather:** a run goes outdoors at 0-25 C when sunny, a ride at 16-35 C when dry, if the whole session fits in your usual window. Otherwise it is marked indoor. Decided up to 7 days ahead. Limits are in `config.toml` (your own values go in `config.local.toml`); while travelling use `./wp location "Miami"`.
-- **Gym results** are written under "WHAT I DID" in that day's calendar event. If no gym session was planned, one is added.
+- **Gym results** are written under "WHAT I DID" in that day's calendar event. Log whenever you like, any exercise: results join the gym session planned that day, else this week's unfinished one of the same kind moves to that day, else an extra one is added.
+- **Gym exercises** take turns every four weeks; bench, deadlift, squat and calf raises stay. Legs start with jumps.
 - **Gym weights:** main lifts are a share of estimated 1-rep max from your log, rising at most 5% per logged session. Complete every set at RPE 8 or less and the next weight goes up 5 lb. Other lifts go up once every set reaches the top of its rep range.
 
 ## Races
@@ -80,14 +81,18 @@ and never changes them or your weekly targets. The Season tab shows how it treat
   and 50% of the biggest recent week for a half or longer, over fewer weeks for shorter races.
 - **B races** are stepping stones: an easier race week, nothing hard in the two days before, then 3 to 14 easy days depending on the distance.
 - **C races** are trained through: one easy day before and half the recovery.
-- **Key runs** follow the next running race: mostly threshold until some weeks before it, then race pace and VO2 max. A target time sets the race pace,
+- **Key runs** follow the next running race: hills and VO2 max repeats first, then threshold in turn with VO2 max, then race pace. Easy weeks get
+  10-second hill sprints and other weeks a few strides after an easy run. A target time sets the race pace,
   within what your threshold pace makes possible. Without one, the pace comes from your threshold.
 - **Long runs** grow by at most a mile or 10% at a time, up to 18 miles or 3 h 15 min for a marathon.
 - **Riding** moves gradually to running before a running race, less so while a cycling race is near. The combined load stays yours.
 
 Where the rules come from: two weeks of taper with 41-60% less volume and unchanged intensity
 ([Bosquet 2007](https://pubmed.ncbi.nlm.nih.gov/17762369/), [Wang 2023](https://pubmed.ncbi.nlm.nih.gov/37163550/)), threshold work before race-specific and
-hard work ([Filipas 2022](https://pubmed.ncbi.nlm.nih.gov/34792817/), in well-trained men), and long runs and volume
+hard work ([Filipas 2022](https://pubmed.ncbi.nlm.nih.gov/34792817/), in well-trained men), VO2 max repeats of 2 minutes or more, 15 minutes in total
+([Wen 2019](https://pubmed.ncbi.nlm.nih.gov/30733142/), [Helgerud 2007](https://pubmed.ncbi.nlm.nih.gov/17414804/)), hill repeats
+([Barnes 2013](https://pubmed.ncbi.nlm.nih.gov/23538293/), 20 well-trained runners), heavy lifting with jumps
+([Llanos-Lagos 2024](https://link.springer.com/article/10.1007/s40279-023-01978-y)), and long runs and volume
 ([Fokkema 2020](https://pubmed.ncbi.nlm.nih.gov/32421886/), an association, not proof). The recovery days after a race are common coaching practice; no good study was found.
 
 ## Data limits

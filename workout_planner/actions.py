@@ -20,7 +20,7 @@ from .models import (Activity, Added, CalendarView, Card, Counts, DayWeather, En
 D = date.fromisoformat
 DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 GYM = ("push", "pull", "legs")
-RUNS = [k for k in lib.POOL if k.endswith("run") or k in ("strides", "vo2-4x4", "half-pace", "hills")]
+RUNS = [k for k in lib.POOL if k.endswith("run") or k in ("strides", "vo2-4x4", "vo2-5x3", "speed-30s", "hill-sprints", "threshold-long", "half-pace", "hills")]
 FTP = ("ftp-test-20", "ftp-test-ramp")
 EXERCISES = [*strength.MAIN, *strength.ACC]
 
@@ -228,6 +228,7 @@ def _relocate(app, moves, force, message):
             app.state.moves.pop(s.key, None)
         else:
             app.state.moves[s.key] = d
+        app.state.linked.pop(s.key, None)
     problems = [p for p in planner.check(app.chosen()) if p not in before]
     if problems and not force:
         raise Refused("Not moved, because: " + "; ".join(problems) + ". You can force it.", True)
@@ -291,28 +292,63 @@ def gym_session_on(app, day):
     return next((s.workout.kind[4:] for s in app.chosen() if s.day == day and s.workout.kind.startswith("gym_")), None)
 
 
+def _link(app, day, session):
+    """Give the results of a day a gym session to live in and say which. Best first: the one planned that day, then one of the
+    same kind planned that week and not done yet, which moves to the day; else a new one."""
+    kind = strength.kind_of([x.exercise for x in app.state.lifts if x.date == day])
+    auto = next((x for x in app.state.added if x.date == day and x.auto), None)
+    if not auto and (here := gym_session_on(app, day)):
+        return f", in the planned {here} session"
+    kind = session or kind or "push"
+    if auto:                                     # made by an earlier save today; more exercises may show it was something else
+        app.state.added[app.state.added.index(auto)] = auto.model_copy(update={"pick": kind})
+        return f", as an extra {kind} session"
+    finished = {x.date for x in app.state.lifts} | {e.external_id for e in app.events if e.paired_activity_id}
+    open_ = [s for s in app.chosen() if s.workout.kind == f"gym_{kind}" and _monday(s.day) == _monday(day)
+             and app.start <= s.day <= app.until and not {s.day, s.key} & finished]
+    if open_:
+        s = min(open_, key=lambda s: abs((s.day - day).days))
+        app.state.linked[s.key] = s.day
+        app.state.moves[s.key] = day
+        return f", as the {kind} session planned for {s.day:%A}"
+    _add_session(app, day, Pick(pick=kind), auto=True)
+    return f", as an extra {kind} session"
+
+
 def gym(app, day, entries, session=None):
     """Save results; logging an exercise again on the same day replaces it.
 
-    entries: {exercise: Entry}
+    entries: {exercise: Entry}. session says what it was; left out, the exercises tell.
     """
     day = _happened(app, day)
     if not entries:
         raise Refused("Nothing to save. Fill in at least one set.")
     for exercise, did in entries.items():
         _put_lift(app, exercise, did, day)
-    if day >= app.start and not gym_session_on(app, day):      # results need an event to live in
-        which = session or next(k for k, v in strength.SESSIONS.items() if next(iter(entries)) in v.exercises)
-        _add_session(app, day, Pick(pick=which), auto=True)
-    return finish(app, f"Saved {len(entries)} exercise{'s' if len(entries) != 1 else ''} for {day}")
+    where = _link(app, day, session) if day >= app.start else ""
+    return finish(app, f"Saved {len(entries)} exercise{'s' if len(entries) != 1 else ''} for {day}{where}")
 
 
 def _drop_auto_session(app, day):
+    """With the last result of a day gone, its session goes too, or back to where it was planned."""
     if any(x.date == day for x in app.state.lifts):
         return
     for x in [x for x in app.state.added if x.date == day and x.auto]:
         app.state.added.remove(x)
-        app.state.choices.pop(f"wp:{day}:{x.slot}", None)
+        key = f"wp:{day}:{x.slot}"
+        app.state.choices.pop(key, None)
+        made = app.state.pushed.get(key)
+        for e in [e for e in app.events if day < app.today and made and e.external_id == key]:      # sync leaves the past alone
+            if sync.fingerprint(e) == made.stored and not e.paired_activity_id:
+                app.client.delete_event(e.id)
+                app.events.remove(e)
+                app.state.pushed.pop(key)
+    for key in [k for k in app.state.linked if app.state.moves.get(k) == day]:
+        before = app.state.linked.pop(key)
+        if key.startswith(f"wp:{before}:"):
+            app.state.moves.pop(key)
+        else:
+            app.state.moves[key] = before
 
 
 def delete_lift(app, day, exercise):
@@ -463,7 +499,8 @@ def start_over(app):
     gone = [e for e in app.events if (e.external_id or "").startswith(sync.PREFIX)
             and e.day >= app.today and not e.paired_activity_id]
     app.until = app.monday + timedelta(6)
-    app.state.until, app.state.choices, app.state.moves, app.state.tests = app.until, {}, {}, []
+    app.state.until, app.state.choices, app.state.tests = app.until, {}, []
+    app.state.moves = {k: v for k, v in app.state.moves.items() if k in app.state.linked}       # these hold results
     app.state.added = [x for x in app.state.added if x.auto]
     kept = {e.external_id for e in app.events if e.external_id} - {e.external_id for e in gone}
     for e in gone:
@@ -521,9 +558,22 @@ def view(app):
     done = [recorded(a) for a in app.activities]
     finished = {events[a.event].external_id: (a, events[a.event]) for a in done if a.event in events}
 
+    loose = [a for a in done if a.event not in events]
+
+    def recording(s, here):
+        """The watch's recording of a gym session that Intervals.icu did not pair. One that came through Strava hides its sport, so it
+        only counts when results were logged and nothing else that day can explain it."""
+        that_day = [a for a in loose if a.day == s.day]
+        gym = [a for a in that_day if a.sport == "WeightTraining"]
+        hidden = [a for a in that_day if not a.sport]
+        open_ = [x for x in here if x.workout.sport in ("Run", "Ride") and x.key not in finished]
+        return gym[0] if gym else hidden[0] if s.logged and len(hidden) == 1 and not open_ else None
+
     def card(s):
         w = s.workout
         a, e = finished.get(s.key, (None, None))
+        if not a and w.sport == "WeightTraining":
+            a = recording(s, [x for x in sessions if x.day == s.day])
         return Card(done=a, key=s.key, day=s.day, slot=s.slot, name=e and e.name or w.name, sport=w.sport, kind=w.kind, minutes=w.minutes,
                     miles=round(w.km / 1.609, 1), load=w.load, hard=w.hard, indoor=w.indoor, chosen=s.chosen or s.key in app.state.moves,
                     logged=s.logged, description=e and e.description or w.description,
@@ -546,7 +596,7 @@ def view(app):
         actual=app.actual, weather=conditions, sessions=cards, unplanned=[a for a in done if a.id not in shown], notes=notes,
         stage=stage, stage_about=strength.STAGES[stage].purpose,
         impromptu=app.state.impromptu, sick=app.state.sick, lift_log=app.state.lifts,
-        lifts={ex: LiftView(label=strength.label_of(ex), next=strength.line(ex, stage, app.book, app.today + timedelta(1))) for ex in EXERCISES},
+        lifts={ex: LiftView(label=strength.label_of(ex), group=strength.GROUP[ex], next=strength.line(ex, stage, app.book, app.today + timedelta(1))) for ex in EXERCISES},
         options=[Option(id=k, about=about) for k, (about, _) in lib.POOL.items() if app.can_run or k not in RUNS],
         source=app.season.source, races=planner.explain(app.season, app.today), can_run=app.can_run, signed_up=s.signed_up,
         settings=SettingsView(days=app.cfg.days, gym=app.cfg.gym, start_hours=plan.start_weekly_hours, max_hours=plan.max_weekly_hours,
@@ -554,19 +604,17 @@ def view(app):
                               injuries=s.injuries, lifts=app.book.known, city=app.state.location and app.state.location.name))
 
 
-def gym_form(app, day, session):
-    """What to fill in for a gym session: the prescription as of that day, plus anything already logged."""
+def gym_form(app, day, session, extra=()):
+    """What to fill in for a gym session: the prescription as of that day, plus anything already logged or asked for in `extra`."""
     day = parse_day(day, app.today)
-    stage, usual = app.season.stage(day), strength.SESSIONS[session].exercises
+    stage, usual = app.season.stage(day), strength.exercises(session, day)
     done = {x.exercise: x for x in app.state.lifts if x.date == day}
-    out = []
-    for ex in (*usual, *(x for x in done if x not in usual)):
-        text = strength.line(ex, stage, app.book, day)
-        plan = re.search(r": (\d+) sets? x (\d+)(?:-(\d+))? reps", text)
-        weight = re.search(r"(?: at|,) ([\d.]+) lb", text)
-        out.append(GymLine(exercise=ex, text=text, logged=done.get(ex), sets=int(plan[1]), reps=int(plan[3] or plan[2]),
-                           weight=float(weight[1]) if weight else 0.0 if "bodyweight" in text else None))
-    return out
+    if unknown := set(extra) - set(EXERCISES):
+        raise Refused(f"No exercise called {', '.join(sorted(unknown))}.")
+    return [GymLine(exercise=ex, label=strength.label_of(ex), group=strength.GROUP[ex], text=strength.line(ex, stage, app.book, day),
+                    logged=done.get(ex), last=next(iter(app.book.before(ex, day)[-1:]), None), goal=strength.goal(ex, stage, app.book, day),
+                    planned=ex in usual)
+            for ex in dict.fromkeys((*usual, *done, *extra))]
 
 
 def weeks(app):

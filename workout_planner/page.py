@@ -10,13 +10,13 @@ from .models import Draft, DraftSet, SignUp
 
 ICON = {"Run": "directions_run", "Ride": "directions_bike", "WeightTraining": "fitness_center", "Workout": "self_improvement"}
 SESSION = {"push": "Push + core", "pull": "Pull + deadlift", "legs": "Runner's legs"}
-SIZE = {"easy-run": ("minutes", "miles"), "long-run": ("miles",), "strides": ("minutes",), "easy-ride": ("minutes",),
+SIZE = {"easy-run": ("minutes", "miles"), "long-run": ("miles",), "strides": ("minutes",), "hill-sprints": ("minutes",), "easy-ride": ("minutes",),
         "tempo-ride": ("minutes",), "fatigue-test-run": ("minutes", "miles"), "fatigue-test-ride": ("minutes",), "mobility": ("minutes",)}
 SOURCE = {"plan": "Your Intervals.icu targets next to what this planner schedules.",
           "recent": "There is no annual plan in your Intervals.icu calendar, so the targets grow gently from your last four weeks. "
                     "Add a plan with weekly Run and Ride load targets there and it is used instead."}
 WEEKDAYS = dict(enumerate(("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")))
-INDOORS = (*[k for k in SIZE if k != "mobility"], "vo2-run", "vo2-4x4", "tempo-run", "threshold-run", "half-pace", "hills",
+INDOORS = (*[k for k in SIZE if k != "mobility"], "vo2-run", "vo2-4x4", "vo2-5x3", "speed-30s", "hill-sprints", "tempo-run", "threshold-run", "threshold-long", "half-pace", "hills",
            "vo2-ride", "threshold-ride", "threshold-test-run", *do.FTP)
 CSS = """
 .nicegui-content{padding:0;gap:0}
@@ -36,7 +36,9 @@ CSS = """
 .when .far{display:none}
 @media(max-width:800px){.month{grid-template-columns:1fr}.cell{min-height:0;font-size:14px}.cell.empty,.cell.other,.weekday{display:none}.when .far{display:inline}}
 @media(max-width:480px){.q-tab{padding:0 8px}}
-.sets .q-field{width:84px}
+.count{width:62px}.count .q-field__control{padding:0 4px}.count input{text-align:center;-moz-appearance:textfield}
+.count input::-webkit-inner-spin-button{display:none}
+.savebar{position:sticky;bottom:0;padding:12px 0;z-index:1}
 """
 
 
@@ -51,7 +53,7 @@ def did(a):
     facts += [f"{a.watts:.0f} W"] if a.watts else []
     facts += [f"{a.hr:.0f} bpm"] if a.hr else []
     facts += [f"load {a.load:.0f}"] if a.load else []
-    return "Done: " + ", ".join(facts) if facts else "Done"
+    return "Done: " + ", ".join(facts) if facts else f"Recorded at {a.at}"
 
 
 def tid(e, name):
@@ -448,31 +450,38 @@ class Page:
         days = [v.today - timedelta(n) for n in range(14)]
         if self.gym_day not in days:
             self.gym_day = v.today
-        planned = next((s.kind[4:] for s in v.sessions if s.day == self.gym_day and s.kind.startswith("gym_")), None)
-        logged = [x.exercise for x in v.lift_log if x.date == self.gym_day]
-        guess = next((k for k, x in do.strength.SESSIONS.items() if logged and logged[0] in x.exercises), None)
-        session = store.get(f"session:{self.gym_day}") or planned or guess or "push"
+        day = self.gym_day
+        planned = next((s for s in v.sessions if s.day == day and s.kind.startswith("gym_")), None)
+        kind = planned and planned.kind[4:]
+        picked = store.get(f"session:{day}")
+        guess = do.strength.kind_of([x.exercise for x in v.lift_log if x.date == day] or store.get(f"draft:{day}", {}))
+        session = picked or kind or guess or "push"
         ui.label(f"Current block: {v.stage}. {v.stage_about}").classes("muted mb-2")
-        with ui.row().classes("w-full items-end gap-4 mb-3"):
+        with ui.row().classes("w-full items-end gap-4 mb-2"):
             def pick_day(e):
                 self.gym_day = e.value
                 self.draw()
 
             def pick_session(e):
-                store[f"session:{self.gym_day}"] = e.value
+                store[f"session:{day}"] = e.value
                 self.draw()
-            tid(ui.select({d: nice(d) + (" (today)" if d == v.today else "") for d in days}, value=self.gym_day, label="Day",
+            tid(ui.select({d: nice(d) + (" (today)" if d == v.today else "") for d in days}, value=day, label="Day",
                           on_change=pick_day).classes("w-44"), "gym-day")
             tid(ui.toggle(SESSION, value=session, on_change=pick_session).props("no-caps"), "gym-session")
+        tid(ui.label(f"Goes with {planned.name}, planned for this day." if planned else
+                     "No gym session is planned for this day. Log what you did: it is matched to this week's planned session of the same kind, "
+                     "or added as an extra one.").classes("muted mb-3"), "gym-match")
         self.gym_box = ui.element("div").classes("w-full")
         with self.gym_box:
             ui.spinner()
-        ui.timer(0, lambda: self.fill_gym(self.gym_day, session, self.gym_box), once=True)
+        ui.timer(0, lambda: self.fill_gym(day, session, picked if not planned else None, self.gym_box), once=True)
         self.draw_lift_history()
 
-    async def fill_gym(self, day, session, box):
+    async def fill_gym(self, day, session, picked, box):
+        # What is typed is kept per day, so a locked phone or a reload does not lose it.
+        draft = self.store.setdefault(f"draft:{day}", {})
         try:
-            form = await run.io_bound(service.read, self.athlete, do.gym_form, day, session)
+            form = await run.io_bound(service.read, self.athlete, do.gym_form, day, session, list(draft))
         except Exception as e:
             box.clear()
             with box:
@@ -480,38 +489,84 @@ class Page:
             return
         if box is not self.gym_box or box.is_deleted:
             return                              # another day was picked meanwhile
-        # What is typed is kept per day, so a locked phone or a reload does not lose it.
-        draft = self.store.setdefault(f"draft:{day}", {})
         box.clear()
         with box, ui.element("div").classes("days"):
             for x in form:
                 self.exercise(day, x, draft)
+        shown = {x.exercise for x in form}
+        names = {k: f"{x.label} ({x.group})" for k, x in sorted(self.v.lifts.items(), key=lambda i: (i[1].group != session, i[1].label)) if k not in shown}
+
+        def add(e):
+            if e.value:
+                draft[e.value] = {"sets": [], "rpe": None}
+                self.draw()
         with box:
-            tid(ui.button("Save session", icon="save", on_click=lambda: self.save_gym(day, session, draft)).classes("mt-3"), "gym-save")
+            tid(ui.select(names, with_input=True, label="Add another exercise", on_change=add).props('clearable behavior=menu')
+                .classes("w-full max-w-md mt-3"), "gym-add")
+            with ui.element("div").classes("savebar"):
+                tid(ui.button("Save", icon="save", on_click=lambda: self.save_gym(day, picked, draft)), "gym-save")
+
+    def counter(self, name, label, value, step, start, top, change, hint=""):
+        """A number with a minus and a plus button. The first press on an empty one fills in `start`."""
+        def press(way):
+            now = field.value
+            field.set_value(start if now is None else min(top, max(0, now + way * step)))
+        with ui.row().classes("items-center no-wrap gap-0"):
+            tid(ui.button(icon="remove", on_click=lambda: press(-1)).props(f'flat round dense aria-label="Less {label}"'), name + "-less")
+            field = tid(ui.number(value=value, min=0, max=top, placeholder=hint, on_change=lambda e: change(e.value))
+                        .props(f'dense outlined hide-bottom-space inputmode="decimal" aria-label="{label}"').classes("count"), name)
+            tid(ui.button(icon="add", on_click=lambda: press(1)).props(f'flat round dense aria-label="More {label}"'), name + "-plus")
+        return field
 
     def exercise(self, day, x, draft):
-        ex, old = x.exercise, x.logged
-        value = (Draft(**draft[ex]) if draft.get(ex) else Draft(sets=old.pairs, rpe=old.rpe) if old else
-                 Draft(sets=[(x.weight, None)] * x.sets))
+        ex, old, last, goal = x.exercise, x.logged, x.last, x.goal
+        unit = "seconds" if goal.hold else "reps"
+        weight = goal.weight if goal.weight is not None else max((w for w, _ in last.pairs), default=None) if last else None
+        blank = lambda: [(weight, None)] * goal.sets
+        value = Draft(**draft[ex]) if draft.get(ex) else Draft(sets=old.pairs, rpe=old.rpe) if old else Draft(sets=blank())
+        if not value.sets:                      # just added
+            value = Draft(sets=old.pairs, rpe=old.rpe) if old else Draft(sets=blank())
 
         def keep():
             draft[ex] = value.model_dump()         # the browser's storage holds plain JSON
+            compare.refresh()
+
+        @ui.refreshable
+        def compare():
+            now = [(s.weight or 0, s.reps) for s in value.sets if s.reps]
+            if not last:
+                return ui.label("First time: nothing to compare with yet.").classes("muted")
+            text = f"Last, {nice(last.date)}: {do.strength.did(ex, last.pairs)}" + (f" (RPE {last.rpe:g})" if last.rpe else "")
+            ui.label(text).classes("muted")
+            if now:
+                tid(ui.label("Now: " + do.strength.change(ex, now, last.pairs)).classes("text-sm font-medium"), f"{ex}-change")
 
         @ui.refreshable
         def rows():
+            with ui.row().classes("no-wrap gap-2 muted w-full"):
+                ui.label("").classes("w-3")
+                ui.label("lb" + (f", {goal.unit}" if goal.unit else "")).classes("grow basis-0 text-center")
+                ui.label(unit).classes("grow basis-0 text-center")
+            fields = []
+
+            def put(number, key, i):
+                one, before = value.sets[i], value.sets[i].weight
+                setattr(one, key, number if number is None or key == "weight" else round(number))
+                if key == "weight" and i + 1 < len(fields):          # the sets still to come follow
+                    after = value.sets[i + 1]
+                    if after.reps is None and after.weight == before:
+                        fields[i + 1].set_value(number)
+                keep()
             for i, one in enumerate(value.sets):
-                def put(e, one=one, k="weight"):
-                    setattr(one, k, e.value)
-                    keep()
-                with ui.row().classes("items-center no-wrap gap-2 sets"):
+                with ui.row().classes("items-center justify-between no-wrap gap-1 w-full"):
                     ui.label(f"{i + 1}").classes("muted w-3")
-                    tid(ui.number("lb", value=one.weight, min=0, max=1000, on_change=put).props('dense inputmode="decimal"'), f"{ex}-w{i}")
-                    ui.label("x")
-                    tid(ui.number("reps", value=one.reps, min=1, max=100, precision=0, placeholder=str(x.reps),
-                                  on_change=lambda e, put=put: put(e, k="reps")).props('dense inputmode="numeric"'), f"{ex}-r{i}")
+                    fields.append(self.counter(f"{ex}-w{i}", f"weight, set {i + 1}", one.weight, goal.step, weight if weight is not None else goal.step, 1000,
+                                 lambda n, i=i: put(n, "weight", i)))
+                    self.counter(f"{ex}-r{i}", f"{unit}, set {i + 1}", one.reps, 5 if goal.hold else 1, goal.hi, 100, lambda n, i=i: put(n, "reps", i),
+                                 hint=str(goal.hi))
 
         def more():
-            value.sets.append(DraftSet(weight=value.sets[-1].weight if value.sets else x.weight))
+            value.sets.append(value.sets[-1].model_copy() if value.sets else DraftSet(weight=weight))
             keep()
             rows.refresh()
 
@@ -521,23 +576,41 @@ class Page:
                 keep()
                 rows.refresh()
 
+        def as_planned():
+            for s in value.sets:
+                s.reps = s.reps or goal.hi
+                s.weight = weight if s.weight is None else s.weight
+            keep()
+            rows.refresh()
+
+        def leave_out():
+            draft.pop(ex, None)
+            self.draw()
+
         with tid(ui.element("div").classes("day"), f"ex-{ex}"):
-            name, _, rest = x.text.partition(": ")
             with ui.row().classes("w-full items-center justify-between no-wrap"):
-                ui.label(name).classes("font-medium")
+                ui.label(x.label).classes("font-medium")
                 if old:
                     tid(ui.button(icon="delete", on_click=lambda: self.drop_lift(day, ex, draft))
-                        .props(f'flat round dense color=negative aria-label="Delete {name}"'), f"{ex}-delete")
-            ui.label(rest[:1].upper() + rest[1:]).classes("muted mb-1")
+                        .props(f'flat round dense color=negative aria-label="Delete {x.label}"'), f"{ex}-delete")
+                elif not x.planned:
+                    tid(ui.button(icon="close", on_click=leave_out).props(f'flat round dense aria-label="Leave out {x.label}"'), f"{ex}-close")
+            rest = x.text.partition(": ")[2]
+            ui.label(rest[:1].upper() + rest[1:]).classes("muted")
+            with ui.element("div").classes("mb-2"):
+                compare()
             rows()
-            with ui.row().classes("items-center gap-1"):
-                tid(ui.button("Add set", on_click=more).props("flat dense"), f"{ex}-more")
-                ui.button("Remove set", on_click=fewer).props("flat dense")
+            with ui.row().classes("items-center gap-1 mt-1"):
+                tid(ui.button(icon="remove", on_click=fewer).props('flat round dense aria-label="Remove a set"'), f"{ex}-fewer")
+                ui.label("Sets").classes("muted")
+                tid(ui.button(icon="add", on_click=more).props('flat round dense aria-label="Add a set"'), f"{ex}-more")
+                if not old:
+                    tid(ui.button("Did it all", icon="done_all", on_click=as_planned).props("flat dense"), f"{ex}-all")
 
                 def effort(e):
                     value.rpe = e.value
                     keep()
-                tid(ui.select({None: "Not noted", **{n: str(n) for n in (5, 6, 7, 7.5, 8, 8.5, 9, 9.5, 10)}}, value=value.rpe, label="RPE",
+                tid(ui.select({None: "Not noted", **{n: f"{n:g}" for n in (5, 6, 7, 7.5, 8, 8.5, 9, 9.5, 10)}}, value=value.rpe, label="RPE",
                               on_change=effort).props("dense").classes("w-28"), f"{ex}-rpe")
 
     async def drop_lift(self, day, ex, draft):
@@ -557,7 +630,7 @@ class Page:
                     entries[ex] = do.entry(sets, x.rpe)
                 except do.Refused as e:
                     return ui.notify(f"{label(ex)}: {e}", type="warning")
-            elif ex in before:
+            elif ex in before and x.sets:
                 return ui.notify(f"{label(ex)} has no reps now. To remove it, use its delete button.", type="warning")
         if not entries:
             return ui.notify("Nothing new to save. Fill in the reps you did.", type="warning")
@@ -578,8 +651,9 @@ class Page:
                     tid(ui.button("Edit", on_click=lambda day=day: self.edit_day(day)).props("flat dense"), f"edit-{day}")
                 for x in log:
                     if x.date == day:
-                        did = ", ".join(f"{'bodyweight' if w == 0 else f'{w:g} lb'} x {r}" for w, r in x.pairs)
-                        ui.label(f"{self.v.lifts[x.exercise].label}: {did}" + (f" (RPE {x.rpe:g})" if x.rpe else "")).classes("words")
+                        past = max((y for y in log if y.exercise == x.exercise and y.date < day), key=lambda y: y.date, default=None)
+                        ui.label(f"{self.v.lifts[x.exercise].label}: {do.strength.did(x.exercise, x.pairs)}" + (f" (RPE {x.rpe:g})" if x.rpe else "")
+                                 + (f". {do.strength.change(x.exercise, x.pairs, past.pairs)}" if past else "")).classes("words")
 
     def edit_day(self, day):
         self.gym_day = day

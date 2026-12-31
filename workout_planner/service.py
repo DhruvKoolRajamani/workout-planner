@@ -11,7 +11,7 @@ from typing import Annotated, Any
 from urllib.parse import parse_qs
 
 import uvicorn
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.security import HTTPBasic
 from pydantic import Field
@@ -352,8 +352,8 @@ def add_api(app):
         return perform(who, do.delete_log, index)
 
     @api("get", "/gym/{day}/{session}")
-    def gym_form(day: str, session: GymDay, who: Me):
-        return read(who, do.gym_form, day, session)
+    def gym_form(day: str, session: GymDay, who: Me, extra: Annotated[list[str], Query()] = []):
+        return read(who, do.gym_form, day, session, extra)
 
     @api("post", "/gym")
     def gym(b: Gym, who: Me):

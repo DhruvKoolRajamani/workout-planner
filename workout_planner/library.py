@@ -10,7 +10,7 @@ from .models import FatigueTest, Step, Workout
 MILE = 1609.344
 EASY, STEADY, MP, TEMPO, THRESH, VO2 = (76, 83), (80, 86), (84, 88), (89, 93), (96, 100), (103, 106)
 JOG, STRIDE = (68, 76), (105, 112)
-HALF, VO2_LONG, VO2_SHORT = (97, 100), (101, 105), (106, 112)
+HALF, VO2_LONG, VO2_SHORT, SPRINT = (97, 100), (101, 105), (106, 112), (112, 125)
 
 
 class Speed(float):
@@ -68,11 +68,17 @@ def easy_note(speed):
                                   "If you cannot talk in full sentences, slow down or walk.") + " RPE 3-4.")
 
 
-def easy_run(speed, minutes=40, strides=0, miles=None):
+def easy_run(speed, minutes=40, strides=0, miles=None, hills=0):
     if miles:
         return _build("easy_run", f"Easy run {miles:g} mi", "Run", "Aerobic volume at low cost.", easy_note(speed),
                       [(1, [Step(EASY, miles=miles, cue="Easy")])], speed)
     minutes = max(20, 5 * round(minutes / 5))
+    if hills:
+        return _build("easy_run", f"Easy run {minutes} min + {hills} hill sprints", "Run", "Power and stiffness for a cheaper stride, with little fatigue.",
+                      easy_note(speed) + " Sprint 10 s up a steep hill (6-8%), nearly all out, then walk down until fully rested. Ignore the pace on the hill. "
+                      "On a treadmill, do relaxed 20 s strides on the flat instead.",
+                      [(1, [Step(EASY, (minutes - 2 * hills) * 60, cue="Easy")]),
+                       (hills, [Step(SPRINT, 10, cue="Hill sprint"), Step((50, 65), 110, cue="Walk back")])], speed)
     if strides:
         blocks = [(1, [Step(EASY, (minutes - 2 * strides) * 60, cue="Easy")]),
                   (strides, [Step(STRIDE, 20, cue="Stride, fast and relaxed"), Step(JOG, 100, cue="Jog")])]
@@ -111,7 +117,7 @@ QUALITY = {
                 [(3, [Step(HALF, 600, cue="Half pace"), Step(JOG, 120, cue="Jog")])]),
     "half_20": ("Half-marathon pace 2 x 18 min", "Longest goal-pace work before the half.", "RPE 7-8, even splits.",
                 [(2, [Step(HALF, 1080, cue="Half pace"), Step(JOG, 180, cue="Jog")])]),
-    "hills": ("Hill repeats 8 x 45 s", "Running strength with little joint-speed stress.", "Strong uphill effort, RPE 7. Jog back down.",
+    "hills": ("Hill repeats 8 x 45 s", "Running strength with little joint-speed stress.", "Hard uphill effort, RPE 8, on a 5-8% slope. Go by effort: the pace will be slower than on the flat. Jog back down.",
               [(8, [Step(THRESH, 45, cue="Uphill"), Step(JOG, 90, cue="Jog down")])]),
     "steady": ("Steady run 2 x 10 min", "Bridge from easy running to tempo.", "Comfortably hard at most, RPE 5.",
                [(2, [Step(MP, 600, cue="Steady"), Step(JOG, 120, cue="Jog")])]),
@@ -121,7 +127,11 @@ QUALITY = {
                    [(2, [Step(TEMPO, 780, cue="Tempo"), Step(JOG, 180, cue="Jog")])]),
     "threshold": ("Threshold 4 x 6 min", "Lift lactate threshold.", "RPE 7-8. Stop a rep early if form breaks down.",
                   [(4, [Step(THRESH, 360, cue="Threshold"), Step(JOG, 90, cue="Jog")])]),
-    "vo2": ("VO2 5 x 3 min", "Maximal aerobic power, used sparingly.", "RPE 8, last rep as fast as the first.",
+    "threshold_long": ("Threshold 5 x 6 min", "Lift lactate threshold, which sets how fast a half marathon can be.", "RPE 7-8. Stop a rep early if form breaks down.",
+                       [(5, [Step(THRESH, 360, cue="Threshold"), Step(JOG, 90, cue="Jog")])]),
+    "speed_30s": ("Speed 10 x 30 s", "Leg speed, so goal pace feels slow.", "Fast but relaxed, RPE 8-9. Jog until you can repeat it cleanly.",
+                  [(10, [Step(SPRINT, 30, cue="Fast"), Step(JOG, 90, cue="Jog")])]),
+    "vo2": ("VO2 max 5 x 3 min", "Raise VO2 max: 15 minutes of hard work.", "RPE 8, last rep as fast as the first.",
             [(5, [Step(VO2, 180, cue="Hard"), Step(JOG, 150, cue="Jog")])]),
     "mp": ("Marathon pace 2 x 20 min", "Rehearse race rhythm.", "Controlled, RPE 5-6.",
            [(2, [Step(MP, 1200, cue="Marathon pace"), Step(JOG, 180, cue="Jog")])]),
@@ -291,6 +301,10 @@ POOL = {
     "vo2-run": ("8 x 1 min fast", lambda s, m, d: quality_run(s, "vo2_1min")),
     "vo2-4x4": ("4 x 4 min hard", lambda s, m, d: quality_run(s, "vo2_4x4")),
     "tempo-run": ("3 x 7 min", lambda s, m, d: quality_run(s, "tempo_short")),
+    "vo2-5x3": ("5 x 3 min hard", lambda s, m, d: quality_run(s, "vo2")),
+    "speed-30s": ("10 x 30 s fast", lambda s, m, d: quality_run(s, "speed_30s")),
+    "hill-sprints": ("easy run with 6 all-out 10 s hill sprints", lambda s, m, d: easy_run(s, m or 40, hills=6)),
+    "threshold-long": ("5 x 6 min", lambda s, m, d: quality_run(s, "threshold_long")),
     "threshold-run": ("4 x 6 min", lambda s, m, d: quality_run(s, "threshold")),
     "half-pace": ("3 x 10 min at half-marathon pace", lambda s, m, d: quality_run(s, "half_10")),
     "hills": ("8 x 45 s uphill", lambda s, m, d: quality_run(s, "hills")),

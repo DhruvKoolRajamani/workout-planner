@@ -106,9 +106,9 @@ def cmd_gym(app, a):
 def cmd_lifts(app, a):
     v = do.view(app)
     print(f"Current block: {v.stage}. {v.stage_about}")
-    for session in strength.SESSIONS.values():
+    for which, session in strength.SESSIONS.items():
         print(f"\n{session.name}")
-        for ex in session.exercises:
+        for ex in strength.exercises(which, app.today):
             last = app.book.before(ex)
             did = " ".join(f"{w:g}x{r}" for w, r in last[-1].pairs) + f" on {last[-1].date}" if last else "nothing logged"
             print(f"  {ex:15} {v.lifts[ex].next}\n{'':18}last: {did}")

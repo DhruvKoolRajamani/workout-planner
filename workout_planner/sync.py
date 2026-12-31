@@ -8,6 +8,7 @@ from datetime import timedelta
 from .models import Diff, Fingerprint, NewEvent, Pushed
 
 PREFIX = "wp:"
+RESULTS = "\n\nWHAT I DID\n"
 
 
 def body(s, at="00:00"):
@@ -39,7 +40,8 @@ def diff(sessions, events, pushed, today):
             if key in remote:
                 d.kept.append(f"{key}: duplicate on the calendar, not touching either")
             remote[key] = e
-    wanted = {s.key: s for s in sessions if (s.day >= today or s.logged) and s.workout.sport != "Rest"}
+    cleared = {k for k, p in pushed.items() if RESULTS in p.sent.description}         # if past and no longer logged: take the results out
+    wanted = {s.key: s for s in sessions if (s.day >= today or s.logged or s.key in cleared) and s.workout.sport != "Rest"}
     for key, s in wanted.items():
         e, prev, new = remote.get(key), pushed.get(key), fingerprint(body(s))
         if e is None:

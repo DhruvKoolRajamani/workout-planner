@@ -292,6 +292,94 @@ def test_logged_gym_session_is_updated_even_when_past_and_paired():
     assert len(sync.diff(s, remote, sent, later).update) == 1
 
 
+def gym_app(log=(), today=date(2027, 1, 6)):
+    """An athlete whose plan holds push on Monday, pull on Wednesday and legs on Thursday."""
+    from types import SimpleNamespace as NS
+    app = NS(state=State(lifts=list(log)), today=today, start=START, until=date(2027, 1, 10), events=[], deleted=[], read_lifts=lambda: None)
+    app.client = NS(delete_event=app.deleted.append)
+
+    def chosen():
+        out = [x for x in make() if x.slot == "gym"]
+        for x in out:
+            x.day = app.state.moves.get(x.key, x.day)
+        return out
+    app.chosen = chosen
+    return app
+
+
+def test_a_gym_log_finds_its_planned_session(monkeypatch):
+    monkeypatch.setattr(actions, "finish", lambda app, m: m)
+    did = Entry(sets=[(100, 8)])
+    app = gym_app()
+    assert "in the planned pull session" in actions.gym(app, "today", {"row": did}) and not app.state.moves and not app.state.added
+    app = gym_app(today=date(2027, 1, 5))        # Tuesday: Wednesday's pull was done a day early
+    assert "planned for Wednesday" in actions.gym(app, "today", {"chinup": did, "row": did, "plank": did})
+    assert app.state.moves == {"wp:2027-01-06:gym": app.today} and not app.state.added
+    actions.gym(app, "today", {"curl": did})     # more of the same day joins it
+    assert len(app.state.moves) == 1 and not app.state.added
+    for ex in ("chinup", "row", "plank", "curl"):
+        actions.delete_lift(app, app.today, ex)
+    assert app.state.moves == app.state.linked == {}
+    monday = [LiftLog(date="2027-01-04", exercise="bench", sets=[(100, 8)])]
+    app = gym_app(monday, date(2027, 1, 5))      # push is done already, so more pushing is extra
+    assert "extra push" in actions.gym(app, "today", {"plank": did, "dip": did})
+    assert [(x.pick, x.auto) for x in app.state.added] == [("push", True)] and not app.state.moves
+    actions.gym(app, "today", {"row": did, "curl": did})
+    assert [x.pick for x in app.state.added] == ["pull"]                # by now mostly pulling
+
+
+def test_clearing_past_results_cleans_the_calendar(monkeypatch):
+    monkeypatch.setattr(actions, "finish", lambda app, m: m)
+    s = [x for x in make() if x.slot == "gym"][:1]
+    later, plain = s[0].day + timedelta(1), s[0].workout.description
+    s[0].workout.description += sync.RESULTS + "Row: 65 lb x 12"
+    remote, sent = stored(s), pushed(s)
+    s[0].workout.description = plain
+    assert len(sync.diff(s, remote, sent, later).update) == 1
+    assert sync.diff(s, stored(s), pushed(s), later).update == []
+    app = gym_app(today=date(2027, 1, 6))
+    actions.gym(app, "2027-01-05", {"plank": Entry(sets=[(0, 60)])}, "legs")
+    actions.delete_lift(app, "2027-01-05", "plank")
+    app = gym_app([LiftLog(date="2027-01-04", exercise="bench", sets=[(100, 8)])])
+    actions.gym(app, "2027-01-05", {"dip": Entry(sets=[(0, 8)])})
+    e = Event(id=9, start_date_local="2027-01-05T00:00:00", external_id="wp:2027-01-05:extra1")
+    app.events, app.state.pushed = [e], {e.external_id: Pushed(sent=sync.fingerprint(e), stored=sync.fingerprint(e))}
+    actions.delete_lift(app, "2027-01-05", "dip")
+    assert app.deleted == [9] and not app.state.pushed and not app.state.added
+
+
+def test_exercises_take_turns_every_four_weeks():
+    start = date(2026, 12, 28)
+    for which in strength.SESSIONS:
+        blocks = [strength.exercises(which, start + timedelta(28 * n)) for n in range(3)]
+        assert blocks[0] == strength.exercises(which, start + timedelta(27)) != blocks[1] != blocks[2]
+        assert {ex for b in blocks for ex in b} <= set(actions.EXERCISES)
+        assert strength.kind_of(blocks[1]) == which
+    assert "bench" in strength.exercises("push", start) and "bench" in strength.exercises("push", start + timedelta(28))
+    assert strength.kind_of(["plank"]) is None
+
+
+def test_progress_is_shown_against_the_last_time():
+    assert strength.change("bench", [(135, 8), (135, 7)], [(130, 8), (130, 8)]) == "+5 lb, -1 rep"
+    assert strength.change("plank", [(0, 60)], [(0, 45)]) == "+15 s"
+    assert strength.change("row", [(65, 8)], [(65, 8)]) == "same as last time"
+    assert "30-45 s" in strength.line("side_plank", "volume", strength.LiftBook(), START)
+
+
+def test_speed_work_builds_towards_the_half():
+    p, hard = season().program, {}
+    for s in make():
+        if s.workout.kind == "quality_run":
+            hard.setdefault(planner._monday(s.day), s.workout.name)
+    before = [name for monday, name in sorted(hard.items()) if monday < date(2027, 3, 29)]
+    first = lambda text: next(i for i, name in enumerate(before) if text in name)
+    assert first("Hill repeats") < first("VO2 max") < first("Half-marathon pace")
+    assert sum("VO2 max" in name for name in before) >= 2
+    assert p[date(2026, 12, 28)].focus == p[date(2027, 1, 4)].focus == "strides"              # an easy start
+    assert any("strides" in s.workout.name for s in make() if s.slot == "run" and s.day > date(2027, 1, 11))
+    assert planner.check(make()) == []
+
+
 def test_results_text():
     book = strength.LiftBook([LiftLog(date="2026-12-31", exercise="pullup", sets=[[0, 6], [0, 5]], rpe=8)])
     assert strength.results(book, date(2026, 12, 31)) == ["Wide pull-up: bodyweight x 6, bodyweight x 5 (RPE 8)"]
@@ -479,7 +567,7 @@ def test_storage_round_trip_is_one_compact_private_file(monkeypatch, tmp_path):
             "settings": {"timezone": "UTC", "publish_from": "2027-01-04", "days": CFG.days, "gym": [], "signed_up": True, "goal": "half",
                          "race_day": "2027-05-01", "run_hours": 0.0, "avoid": ["runs"], "lifts": {"bench": 150.0}, "injuries": "knee"},
             "choices": {"wp:2027-01-05:run": {"pick": "easy-run", "miles": 5.0, "indoor": False}, "wp:2027-01-06:ride": {"pick": "rest"}},
-            "added": [{"date": "2027-01-07", "slot": "extra1", "pick": "push", "auto": True}], "moves": {"wp:2027-01-05:run": "2027-01-06"},
+            "added": [{"date": "2027-01-07", "slot": "extra1", "pick": "push", "auto": True}], "moves": {"wp:2027-01-05:run": "2027-01-06"}, "linked": {"wp:2027-01-05:gym": "2027-01-05"},
             "impromptu": [{"date": "2027-01-04", "sport": "squash", "minutes": 60, "rpe": 8, "load": 100, "tracked": False}],
             "lifts": [{"date": "2027-01-04", "exercise": "bench", "sets": [[130.0, 8], [0.0, 6]], "rpe": None}],
             "sick": [{"start": "2027-01-01", "end": None, "fever": True, "note": ""}],
