@@ -1,0 +1,46 @@
+[Unit]
+Description=Workout planner web app (FastAPI + NiceGUI)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=workout-planner
+Group=workout-planner
+WorkingDirectory=/opt/workout-planner
+Environment=WP_DATA=/var/lib/workout-planner NICEGUI_STORAGE_PATH=/var/lib/workout-planner/web PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/workout-planner/.venv/bin/python -m workout_planner.service
+Restart=always
+RestartSec=5
+
+# It faces the internet, so it may write its own data and see little else.
+StateDirectory=workout-planner
+StateDirectoryMode=0700
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=-/mnt -/media -/srv -/run/docker.sock -/run/containerd -/run/dbus
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+MemoryMax=2G
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,145 @@
+# Workout planner
+
+Fills an Intervals.icu annual plan with dated, structured workouts and re-plans them from what you actually do. Several athletes can use it, each with their own plan.
+It never changes your targets, phases, notes or race: it only touches events it created (`external_id` starting `wp:`).
+
+Plans are derived from each athlete's calendar and answers.
+
+## Setup
+
+    cp .env.example .env && chmod 600 .env             # keys and secrets
+    cp config.local.example.toml config.local.toml     # your location and domain names; delete what you do not need
+    ./deploy/install.sh       # the web app as a service under its own account
+
+Sign in on the web page, fill in the form, look the plan over and press Upload. Nothing reaches the calendar before that.
+`./wp` does the same from the terminal for the athlete in `.env`, or `./wp --athlete i123456 today` when several people have signed in.
+
+## Another athlete
+
+They open the web page and sign in with their own athlete ID and API key, then fill in the form: city for the weather, goal and race day, a normal
+week now, hours, gym sessions, recent lifts, injuries, and which day is for what. All of it can be changed later on the Settings tab.
+
+- Weekly load comes from Run and Ride targets in their Intervals.icu calendar. Without any, it grows 5% a week from their last four weeks (or from the form), with every fourth week easier.
+- Hard sessions appear only above a weekly load of 110. Races in the calendar or the form get a taper and an easy week after.
+- Runs need a threshold pace in their Intervals.icu settings.
+
+## Every day
+
+| Command | Effect |
+|---|---|
+| `./wp today` | Weather, today's plan, and everything you could do instead |
+| `./wp swap today long-run --miles 9` | Do something else |
+| `./wp swap tomorrow easy-ride --minutes 90 --indoor` | A trainer ride during meetings |
+| `./wp swap today original` | Undo |
+| `./wp fatigue-test sat` | Add the 3 min submaximal fatigue test to that day's run or ride (`--off` removes it) |
+| `./wp swap sat ftp-test-20` | Test your FTP; also `ftp-test-ramp`, and `threshold-test-run` for pace and heart rate |
+| `./wp switch fri sat` | Exchange two whole days |
+| `./wp move sat sun --slot run` / `./wp skip fri` / `./wp add sun mobility` | Move, drop or add one session |
+| `./wp refresh` | Re-plan the rest of the week from recorded load |
+
+The fatigue test uses the duration and target set in Intervals.icu (Settings, sport, Submaximal Fatigue Test). It shows whether you are
+fitter or tired; only the FTP and threshold tests are meant for resetting zones.
+
+## Every week
+
+`./wp next` reviews this week and generates the following one from the annual plan, limited by your last four weeks of load.
+
+## Other sport, illness, gym
+
+| Command | Effect |
+|---|---|
+| `./wp log squash 60 8` | Unplanned session: minutes, then RPE 1-10. Add `--tracked` if Intervals.icu already shows a load |
+| `./wp sick [--fever] [--date mon]` | Rest now. `./wp well` when symptoms are gone |
+| `./wp sick --date 2027-01-04 --until 2027-01-08` | Record an illness that is over |
+| `./wp gym` | Fill in today's gym session: `135x8 135x7 @8`, bodyweight `bwx6` |
+| `./wp lift bench 135x8 135x8` | Log one exercise |
+| `./wp start-over` | Delete all upcoming planned workouts and generate this week again |
+| `./wp unlog today` | Remove that day's gym and sport logs |
+| `./wp lifts` / `./wp blocks` | Current weights / how the gym work changes through the plan |
+
+`./wp status`, `./wp plan --details` and `./wp evaluate` show fitness, the schedule, and weekly targets against planned volume.
+
+## Rules
+
+- **Load is only removed automatically.** Missed sessions are not made up; `refresh` tells you if one still fits.
+- **Growth limit:** a week may exceed the 4-week average by 20% in total and 25% in running.
+- **Illness:** full rest, then easy-only for as long as you were ill (2-10 days, plus 3 with fever).
+- **Hard days:** at most two hard sessions a week besides the long run, never two hard runs in a row.
+- **Your picks** (marked `*`) are not trimmed to fit the week; other sessions are.
+- **Your calendar edits win:** events you change or delete in Intervals.icu are left alone.
+- **Weather:** a run goes outdoors at 0-25 C when sunny, a ride at 16-35 C when dry, if the whole session fits in your usual window. Otherwise it is marked indoor. Decided up to 7 days ahead. Limits are in `config.toml` (your own values go in `config.local.toml`); while travelling use `./wp location "Miami"`.
+- **Gym results** are written under "WHAT I DID" in that day's calendar event. If no gym session was planned, one is added.
+- **Gym weights:** main lifts are a share of estimated 1-rep max from your log, rising at most 5% per logged session. Complete every set at RPE 8 or less and the next weight goes up 5 lb. Other lifts go up once every set reaches the top of its rep range.
+
+## Races
+
+Put your races on the Intervals.icu calendar as A, B or C races, with a distance and, if you have one, a target time. The planner reads all of them
+and never changes them or your weekly targets. The Season tab shows how it treats each one.
+
+- **The season builds towards** the race with the highest priority, and of several the last one. It and every A race get a taper: at most 75%, 60%
+  and 50% of the biggest recent week for a half or longer, over fewer weeks for shorter races.
+- **B races** are stepping stones: an easier race week, nothing hard in the two days before, then 3 to 14 easy days depending on the distance.
+- **C races** are trained through: one easy day before and half the recovery.
+- **Key runs** follow the next running race: mostly threshold until some weeks before it, then race pace and VO2 max. A target time sets the race pace,
+  within what your threshold pace makes possible. Without one, the pace comes from your threshold.
+- **Long runs** grow by at most a mile or 10% at a time, up to 18 miles or 3 h 15 min for a marathon.
+- **Riding** moves gradually to running before a running race, less so while a cycling race is near. The combined load stays yours.
+
+Where the rules come from: two weeks of taper with 41-60% less volume and unchanged intensity
+([Bosquet 2007](https://pubmed.ncbi.nlm.nih.gov/17762369/), [Wang 2023](https://pubmed.ncbi.nlm.nih.gov/37163550/)), threshold work before race-specific and
+hard work ([Filipas 2022](https://pubmed.ncbi.nlm.nih.gov/34792817/), in well-trained men), and long runs and volume
+([Fokkema 2020](https://pubmed.ncbi.nlm.nih.gov/32421886/), an association, not proof). The recovery days after a race are common coaching practice; no good study was found.
+
+## Data limits
+
+- Intervals.icu withholds Strava-sourced activity details from its API. Weekly totals and daily load still come through.
+- Gym sessions and some sports arrive without a load. `refresh` points them out.
+- Apple Health cannot be read from Linux. An iPhone app has to send it to Intervals.icu, where this reads HRV, resting HR and VO2 max.
+- Weather comes from Open-Meteo, which receives only the approximate location.
+
+## Web app
+
+`./deploy/install.sh` installs the `workout-planner` systemd service, which starts at boot and restarts after a crash. Run it again after
+changing the code, `config.toml`, `config.local.toml` or `.env`: the service uses its own copy in `/opt/workout-planner` and keeps its data in `/var/lib/workout-planner`.
+It runs as the user `workout-planner`, which cannot read home folders or `/mnt`, use Docker, or change its own code.
+
+- Open `http://<its address>:8090` from the home network.
+- Sign in with your Intervals.icu athlete ID and API key (Intervals.icu: Settings, Developer Settings). Intervals.icu confirms whose key it is, and
+  it is kept in `logins/<athlete>.json` in the data folder, readable by the server's user only. After changing the key there, sign in again; that signs your other devices out.
+- `WP_ATHLETES=i123456,i234567` in `.env` names who may sign in. Without it, anyone who can open the page and has an Intervals.icu account
+  gets a planner of their own. To shut someone out, take them off the list and run `install.sh`; to delete their data too, see Data below.
+- Ten wrong sign-ins from one address block it for 15 minutes.
+- A sign-in lasts 90 days. To end every one at once, say after losing a device, remove the `WP_SESSION_SECRET` line from `.env` and run `install.sh`, which makes a new one.
+- Optional "Sign in with Intervals.icu" button (it also offers Strava), once an app is approved: apply at https://intervals.icu/oauth/apply, register
+  `https://<domain>:8443/oauth/callback` and `https://<public>/oauth/callback` (website `https://<domain>:8443`, privacy policy `https://<domain>:8443/privacy`), put
+  `INTERVALS_CLIENT_ID` and `INTERVALS_CLIENT_SECRET` in `.env` and restart. Intervals.icu only accepts `https` addresses (or
+  `http://localhost`), so set up the certificate below first.
+- `.env` keeps what belongs to the server: `WP_SESSION_SECRET` and `DUCKDNS_TOKEN`.
+- Logs: `journalctl -u workout-planner -f`. Restart: `sudo systemctl restart workout-planner`.
+- API: the same actions under `/api`, with your athlete ID and API key as HTTP Basic sign-in (`curl -u i123456 https://<domain>:8443/api/view` asks for the key), after signing in on the page once. Interactive reference at `/docs` once signed in.
+- The page, the API and `./wp` share `workout_planner/actions.py` and the same data, so they can be mixed freely.
+- HTTPS: set `domain` in `config.local.toml` to a DuckDNS name that points to this machine's home address, put `DUCKDNS_TOKEN` in `.env`, and run
+  `python -m workout_planner.tls --agree` once as the service's user (see Data below; this accepts the Let's Encrypt terms), then restart. The page moves to
+  `https://<domain>:8443`, port 8090 only redirects there, and the service renews the certificate itself. The router may have to allow this
+  machine's address under its DNS rebind protection. If the name does not resolve, `https://<its address>:8443` still works after a browser warning.
+- From outside: `public` in `config.local.toml` names an address that reaches the planner through a Cloudflare Tunnel, `deploy/workout-planner-tunnel.service`.
+  Never forward ports on the router. Cloudflare asks for a login first (Zero Trust, Access controls, an Allow policy lists the emails), and the
+  tunnel refuses whatever did not pass it. To let someone else in, add their email there and their athlete ID to `WP_ATHLETES`.
+  Its settings follow `deploy/tunnel.example.yml`, installed as `/etc/cloudflared/workout-planner.yml`; its key is `/etc/cloudflared/workout-planner.json`, readable by root only. Never commit either.
+  To close the door: `sudo systemctl disable --now workout-planner-tunnel`. The home address keeps working.
+
+## Data
+
+`/var/lib/workout-planner/athletes.parquet` holds one row per athlete, written with pyarrow and read with DuckDB. Parquet suits few large files, so there is one, rewritten whole
+on every change with zstd in a single row group (up to 122,880 rows). It is replaced in one step, so a crash cannot leave half a file. To look inside:
+
+    sudo /opt/workout-planner/.venv/bin/python -c "import duckdb; duckdb.sql(\"SELECT athlete, until, len(lifts) AS lifts FROM '/var/lib/workout-planner/athletes.parquet'\").show()"
+
+To remove an athlete, with the service stopped, delete their file in `/var/lib/workout-planner/logins` and their row. Commands like this one run as the service's user:
+
+    cd /opt/workout-planner && sudo -u workout-planner env WP_DATA=/var/lib/workout-planner .venv/bin/python -c "from workout_planner import state; state.remove('i123456')"
+
+Everything passed around or stored is a Pydantic model in `workout_planner/models.py`, on three bases: `Frozen` (cannot change), `Record` (edited in place, each
+change checked) and `Remote` (from Intervals.icu; unknown fields ignored). The Parquet columns are derived from `State`, so a new field there is all it takes.
+
+Tests: `.venv/bin/python -m pip install -e '.[web,dev]'`, then `.venv/bin/python -m pytest -q`.

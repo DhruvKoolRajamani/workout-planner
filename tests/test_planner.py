@@ -1,0 +1,595 @@
+import re
+from datetime import date, timedelta
+
+import pytest
+
+from workout_planner import library as lib
+from workout_planner import planner, sync
+from workout_planner import strength, weather
+from workout_planner.adapt import adapt, apply_sickness, cap_growth, impromptu_load, readiness, spacing
+from workout_planner import actions
+from workout_planner.actions import parse_day, parse_sets
+from workout_planner.app import completed_load
+from workout_planner.config import athlete_config
+from workout_planner.models import Entry, Event, ExtraSport, Hour, Illness, LiftLog, LoadSummary, Pushed, Settings, SignUp, State, Wellness
+
+SPEED, START = 2.9, date(2026, 12, 30)
+CFG = athlete_config(Settings())
+MINE = {"bench": 200, "deadlift": 330, "pec_fly": 90, "lateral_raise": 15, "plate_rotation": 35, "row": 55, "pulldown": 100, "curl": 30, "hammer_curl": 30}
+LOADS = [150, 150, 165, 180, 125, 165, 180, 200, 140, 180, 200, 220, 150, 200, 220, 240, 170, 220, 240, 260, 210, 120]
+RECOVERY = {4, 8, 12, 16}
+
+
+def calendar():
+    ev, monday = [], date(2026, 12, 28)
+    mk = lambda d, end, cat, **k: ev.append(Event(start_date_local=f"{d}T00:00:00", end_date_local=f"{end}T00:00:00", category=cat, **k))
+    for i, load in enumerate(LOADS):
+        d = monday + timedelta(7 * i)
+        for sport in ("Ride", "Run"):
+            mk(d, d + timedelta(1), "TARGET", type=sport, load_target=load, name="Weekly")
+        if i in RECOVERY:
+            mk(d, d + timedelta(1), "NOTE", name="Recovery Week")
+    mk(monday, date(2027, 3, 29), "PLAN", tags=["Base"])
+    mk(date(2027, 3, 29), date(2027, 5, 17), "PLAN", tags=["Build"])
+    mk(date(2027, 5, 17), date(2027, 5, 31), "PLAN", tags=["Peak"])
+    mk(date(2027, 5, 29), date(2027, 5, 30), "RACE_B", type="Run", distance=42195.0, name="Marathon")
+    mk(date(2027, 4, 3), date(2027, 4, 4), "RACE_B", type="Run", distance=21097.0, moving_time=7200, name="Half")
+    mk(date(2027, 2, 27), date(2027, 2, 28), "RACE_B", type="Ride", distance=100000.0, name="100k ride")
+    mk(date(2027, 1, 23), date(2027, 1, 24), "RACE_C", type="Run", distance=5000.0, name="Parkrun")
+    return ev
+
+
+def season():
+    return planner.season(calendar(), CFG, SPEED, START, START)
+
+
+def make(profile="marathon"):
+    cfg = CFG.model_copy(update={"plan": CFG.plan.model_copy(update={"profile": profile})})
+    return planner.generate(season(), cfg, SPEED, START, strength.LiftBook((), MINE))
+
+
+def stored(sessions):
+    """What the server would hold after a push."""
+    return [Event(**sync.body(s).model_dump(), id=i) for i, s in enumerate(sessions)]
+
+
+def pushed(sessions):
+    return {s.key: Pushed(sent=sync.fingerprint(sync.body(s)), stored=sync.fingerprint(sync.body(s))) for s in sessions}
+
+
+@pytest.mark.parametrize("profile", ["marathon", "as_written"])
+def test_schedule_rules(profile):
+    s = make(profile)
+    assert planner.check(s) == []
+    assert min(x.day for x in s) == START and max(x.day for x in s) < date(2027, 5, 30)
+
+
+def test_volume_is_bounded():
+    rows = planner.weekly_rows(season().targets, make())
+    longs = [r.long_km for r in rows if r.long_km]
+    best = longs[0]
+    for x in longs[1:]:
+        assert x <= best + 2.5
+        best = max(best, x)
+    for r in rows:
+        assert r.total_min <= 9.7 * 60
+        assert r.run_load + r.ride_load <= r.week.target * 1.05
+
+
+def test_step_text_and_units():
+    for s in make():
+        if s.workout.sport not in ("Run", "Ride"):
+            assert not re.search(r"^\s*-", s.workout.description, re.M)
+            continue
+        steps = [l for l in s.workout.description.splitlines() if l.startswith("- ")]
+        assert steps
+        unit = r"% Pace" if s.workout.sport == "Run" else r"%"
+        for l in steps:
+            assert re.fullmatch(r"- [A-Za-z][A-Za-z ,2-]* (\d+m)?(\d+s)?([\d.]+mi)? \d+-\d+" + unit, l), l
+
+
+def test_push_twice_is_a_no_op():
+    s = make()
+    d = sync.diff(s, [], {}, START)
+    assert len(d.create) == len(s)
+    d = sync.diff(s, stored(s), pushed(s), START)
+    assert (d.create, d.update, d.delete, d.same) == ([], [], [], len(s))
+    # Even with the local state file lost, nothing is duplicated.
+    assert sync.diff(s, stored(s), {}, START).create == []
+
+
+def test_athlete_edits_and_deletions_win():
+    s = make()[:4]
+    remote = stored(s)
+    remote[0] = remote[0].model_copy(update={"name": "My own ride"})
+    d = sync.diff(s, remote[:3], pushed(s), START)
+    assert not d.create and not d.update and len(d.kept) == 2
+
+
+def test_foreign_events_are_never_touched():
+    s = make()[:3]
+    d = sync.diff(s, [e.model_copy(update={"id": 9}) for e in calendar()], {}, START)
+    assert not d.delete and not d.update
+
+
+def run_adapt(sessions, today, actual=None, impromptu=(), wellness=()):
+    base = {}
+    for s in make():
+        m = s.day - timedelta(s.day.weekday())
+        base[m] = base.get(m, 0) + s.workout.load
+    return adapt(sessions, base, today, actual or {}, list(impromptu), list(wellness), CFG, SPEED)
+
+
+def on_plan(sessions, monday, today):
+    a = {}
+    for s in sessions:
+        if monday <= s.day < today:
+            a[s.day] = a.get(s.day, 0) + s.workout.load
+    return a
+
+
+def test_hard_squash_before_long_run_eases_it_and_trims_week():
+    monday, friday = date(2027, 1, 4), date(2027, 1, 8)
+    s = make()
+    before = sum(x.workout.load for x in s if friday <= x.day <= monday + timedelta(6))
+    squash = ExtraSport(date=friday, sport="squash", minutes=60, rpe=8, load=impromptu_load(60, 8))
+    s, notes = run_adapt(s, friday, on_plan(s, monday, friday), [squash])
+    after = sum(x.workout.load for x in s if friday <= x.day <= monday + timedelta(6))
+    assert before - after >= 45 and any("Long run" in n for n in notes)
+    assert planner.check(s) == []
+
+
+def test_skipped_days_are_not_made_up():
+    s = make()
+    plan = [x.workout.name for x in s]
+    s, notes = run_adapt(s, date(2027, 1, 8), {})
+    assert notes == [] and [x.workout.name for x in s] == plan
+
+
+def test_gentle_extra_changes_nothing_hard():
+    yoga = ExtraSport(date="2027-01-08", sport="yoga", minutes=30, rpe=2, load=impromptu_load(30, 2))
+    s = make()
+    s, notes = run_adapt(s, date(2027, 1, 8), on_plan(s, date(2027, 1, 4), date(2027, 1, 8)), [yoga])
+    assert not any("Long run" in n for n in notes)
+
+
+def test_readiness():
+    g, t = CFG.guardrails, date(2027, 2, 1)
+    row = lambda n, **k: Wellness(**{"id": t - timedelta(n), "ctl": 40, "atl": 45, **k})
+    assert readiness([row(1)], t, g) is None
+    assert "form" in readiness([row(1, atl=70)], t, g)
+    assert readiness([row(0, atl=70), row(1)], t, g) is None     # today's row counts planned load
+    assert "HRV" in readiness([row(n, hrvSDNN=40 if n < 3 else 60) for n in range(30)], t, g)
+    assert "resting HR" in readiness([row(n, restingHR=58 if n < 3 else 48) for n in range(30)], t, g)
+
+
+def test_bad_input():
+    for args in ((60, 11), (0, 5)):
+        with pytest.raises(ValueError):
+            impromptu_load(*args)
+
+
+class FakeClient:
+    def __init__(self, parse=True):
+        self.made, self.parse = [], parse
+
+    def create_event(self, b):
+        self.made.append(b)
+        steps = [1] if self.parse and b.type in ("Run", "Ride") else []
+        return Event(**b.model_dump(), id=len(self.made), workout_doc={"steps": steps})
+
+
+def test_canary_stops_a_bad_bulk_write():
+    s = make()
+    for parse, count in ((True, len(s)), (False, 1)):
+        c, state = FakeClient(parse), State()
+        r = sync.apply(c, sync.diff(s, [], {}, START), state, lambda: None)
+        assert len(c.made) == count == len(state.pushed) and bool(r) != parse
+
+
+def hour(temp=10, code=1, prob=0, rain=0, light=1):
+    return Hour(temp=temp, code=code, prob=prob, rain=rain, light=light)
+
+
+@pytest.mark.parametrize("sport,kw,indoor", [
+    ("Run", {}, False), ("Run", {"temp": -1}, True), ("Run", {"temp": 26}, True), ("Run", {"temp": 0}, False),
+    ("Run", {"temp": 25}, False), ("Run", {"code": 3}, True), ("Run", {"rain": 0.2, "code": 51}, True),
+    ("Run", {"light": 0}, True), ("Ride", {"temp": 15}, True), ("Ride", {"temp": 16}, False),
+    ("Ride", {"temp": 35, "code": 3}, False), ("Ride", {"temp": 36}, True)])
+def test_weather_rules(sport, kw, indoor):
+    day = date(2027, 1, 9)
+    assert weather.decide(sport, 60, day, {day: {h: hour(**kw) for h in range(24)}}, CFG)[0] is indoor
+    assert weather.decide(sport, 60, day, {}, CFG) is None
+
+
+def test_weather_needs_the_whole_session_to_fit():
+    day = date(2027, 1, 9)
+    days = {day: {h: hour(code=1 if h == 13 else 61) for h in range(24)}}
+    assert weather.decide("Run", 60, day, days, CFG)[0] is False
+    assert weather.decide("Run", 110, day, days, CFG)[0] is True
+
+
+def test_sickness_rests_then_ramps():
+    s = make()
+    sick = [Illness(start="2027-01-04", end="2027-01-08", fever=True)]
+    light = lambda x: lib.strength("push", "recovery", strength.LiftBook(), x.day)
+    before = {x.key: x.workout.load for x in s}
+    apply_sickness(s, sick, date(2027, 1, 4), SPEED, light)
+    for x in s:
+        if date(2027, 1, 4) <= x.day <= date(2027, 1, 8):
+            assert x.workout.sport == "Rest"
+        elif date(2027, 1, 8) < x.day <= date(2027, 1, 16):
+            assert not x.workout.hard and x.workout.load <= max(before[x.key], 28)
+        else:
+            assert x.workout.load == before[x.key]
+
+
+def test_growth_is_capped_after_a_break():
+    s, today = make(), date(2027, 1, 18)
+    weeks = [date(2027, 1, 18) - timedelta(7 * n) for n in range(5)]
+    low, normal = {m: 60 for m in weeks}, {m: 400 for m in weeks}
+    assert cap_growth(s, normal, normal, today, CFG, SPEED, date(2026, 12, 28)) == []
+    assert cap_growth(s, low, low, today, CFG, SPEED, date(2026, 12, 28))
+    assert sum(x.workout.load for x in s if weeks[0] <= x.day < weeks[0] + timedelta(7)) < 190
+
+
+def test_picked_long_run_replaces_the_planned_one():
+    s = make()
+    thursday = next(x for x in s if x.day == date(2027, 1, 7) and x.slot == "ride")
+    thursday.workout, thursday.chosen = lib.long_run(SPEED, 9), True
+    spacing(s, date(2027, 1, 6), {}, SPEED)
+    assert next(x for x in s if x.day == date(2027, 1, 9)).workout.kind == "easy_run"
+
+
+def test_weights_follow_the_log():
+    d = date(2027, 2, 1)
+    log = lambda day, ex, sets, rpe=None: LiftLog(date=day, exercise=ex, sets=sets, rpe=rpe)
+    assert "145 lb" in strength.line("bench", "volume", strength.LiftBook((), MINE), d)
+    stronger = strength.LiftBook([log("2027-01-11", "bench", [[155, 10], [155, 10]], 8)], MINE)
+    assert "150 lb" in strength.line("bench", "volume", stronger, d)
+    assert "145 lb" in strength.line("bench", "volume", stronger, date(2027, 1, 11))   # not rewritten in hindsight
+    assert strength.LiftBook([log("2027-01-06", "row", [[65, 12]] * 3)], MINE).accessory("row", d) == 70
+    assert strength.LiftBook([log("2027-01-06", "row", [[65, 9]] * 3)], MINE).accessory("row", d) == 65
+    assert strength.LiftBook([log("2027-01-06", "row", [[65, 6]] * 3)], MINE).accessory("row", d) == 60
+    assert strength.LiftBook([log("2027-01-06", "pullup", [[0, 8]] * 3)], MINE).accessory("pullup", d) == 5
+
+
+def test_parsing():
+    assert parse_sets(["135x8", "bwx6", "@8"]) == Entry(sets=[(135, 8), (0, 6)], rpe=8)
+    for bad in (["135"], ["@8"], ["135x8", "@11"]):
+        with pytest.raises(ValueError):
+            parse_sets(bad)
+    wed = date(2026, 12, 30)
+    assert parse_day("sat", wed) == date(2027, 1, 2) and parse_day("wed", wed) == wed
+
+
+def test_every_choice_builds():
+    for name in lib.POOL:
+        w = planner.pick(name, START, SPEED, strength.LiftBook())
+        assert w.minutes or name == "rest"
+
+
+def test_completed_load_ignores_wellness():
+    class Client:
+        def summary(self, a, b):
+            assert a == b
+            return [LoadSummary(training_load=7)] if a == START else []
+
+        def wellness(self, *_):
+            raise AssertionError("wellness includes planned load")
+
+    assert completed_load(Client(), START - timedelta(1), START) == {START - timedelta(1): 0, START: 7}
+
+
+def test_logged_gym_session_is_updated_even_when_past_and_paired():
+    s = [x for x in make() if x.slot == "gym"][:1]
+    remote, sent = stored(s), pushed(s)
+    remote[0] = remote[0].model_copy(update={"paired_activity_id": "1"})
+    s[0].workout.description += "\n\nWHAT I DID\nRow: 65 lb x 12"
+    later = s[0].day + timedelta(1)
+    assert sync.diff(s, remote, sent, later).update == []
+    s[0].logged = True
+    assert len(sync.diff(s, remote, sent, later).update) == 1
+
+
+def test_results_text():
+    book = strength.LiftBook([LiftLog(date="2026-12-31", exercise="pullup", sets=[[0, 6], [0, 5]], rpe=8)])
+    assert strength.results(book, date(2026, 12, 31)) == ["Wide pull-up: bodyweight x 6, bodyweight x 5 (RPE 8)"]
+    assert strength.results(book, date(2027, 1, 1)) == []
+
+
+def test_changing_sport_replaces_the_event():
+    class Client(FakeClient):
+        gone, changed = [], []
+
+        def delete_event(self, i):
+            self.gone.append(i)
+
+        def update_event(self, i, b):
+            self.changed.append(i)
+            return self.create_event(b)
+
+    s = make()[:1]
+    remote, state = stored(s), State(pushed=pushed(s))
+    s[0].workout = lib.strength("push", "volume", strength.LiftBook(), START)
+    c = Client()
+    r = sync.apply(c, sync.diff(s, remote, state.pushed, START), state, lambda: None)
+    assert (c.gone, c.changed, len(c.made), r) == ([0], [], 1, [])
+    assert s[0].key in state.pushed
+
+
+def test_completed_work_raises_the_weight_and_light_weeks_do_not_lower_it():
+    d = date(2027, 2, 1)
+    log = lambda sets, rpe=None: strength.LiftBook([LiftLog(date="2027-01-11", exercise="bench", sets=sets, rpe=rpe)], MINE)
+    assert "150 lb" in strength.line("bench", "volume", log([[145, 8]] * 3, 8), d)
+    assert "145 lb" in strength.line("bench", "volume", log([[145, 8], [145, 8], [145, 6]], 8), d)
+    assert "145 lb" in strength.line("bench", "volume", log([[115, 6]] * 2, 5), d)
+    assert "130 lb" in strength.line("bench", "volume", log([[145, 7], [145, 6]], 10), d)
+
+
+def test_short_tempo_ride_is_still_a_tempo_ride_or_refused():
+    assert lib.ride(50, tempo=True).kind == lib.ride(75, tempo=True).kind == "tempo_ride"
+    assert lib.ride(50, tempo=True).minutes == 50
+    with pytest.raises(actions.Refused):
+        actions.selection("tempo-ride", 45)
+
+
+def test_start_over_deletes_only_upcoming_planner_events(monkeypatch):
+    from types import SimpleNamespace as NS
+    day = lambda i, d, key, **k: Event(id=i, start_date_local=f"{d}T00:00:00", external_id=key, **k)
+    events = [day(1, "2026-12-30", "wp:a:run"), day(2, "2026-12-29", "wp:b:run"), day(3, "2027-01-04", None),
+              day(4, "2026-12-30", "wp:c:ride", paired_activity_id="x"), day(5, "2027-01-09", "wp:d:run")]
+    deleted, lift = [], LiftLog(date="2026-12-29", exercise="bench", sets=[(100, 5)])
+    made = Pushed(sent={"day": "2026-12-30"}, stored={"day": "2026-12-30"})
+    app = NS(events=events, today=date(2026, 12, 30), monday=date(2026, 12, 28), until=None, client=NS(delete_event=deleted.append), save=lambda: None,
+             state=State(lifts=[lift], choices={"wp:a:run": {"pick": "rest"}}, pushed={k: made for k in ("wp:a:run", "wp:b:run", "wp:c:ride", "wp:d:run", "wp:gone:run")}))
+    monkeypatch.setattr(actions, "finish", lambda app, m: m)
+    assert "Deleted 2" in actions.start_over(app)
+    assert deleted == [1, 5] and app.state.until == date(2027, 1, 3) and app.state.lifts == [lift] and not app.state.choices
+    assert set(app.state.pushed) == {"wp:b:run", "wp:c:ride"}
+
+
+def test_same_day_runs_get_a_later_start_time():
+    from datetime import datetime
+    s = next(x for x in make() if x.workout.sport == "Run")
+    s.day = START
+    at = lambda h, m, d=START: sync.timed(s, datetime(d.year, d.month, d.day, h, m)).start_date_local
+    assert at(16, 33) == f"{START}T17:30:00"
+    assert at(23, 40) == f"{START}T23:55:00"
+    assert at(16, 33, START - timedelta(1)) == f"{START}T00:00:00"
+    assert sync.fingerprint(sync.timed(s, datetime(START.year, START.month, START.day, 9))) == sync.fingerprint(sync.body(s))
+
+
+# ---------- other athletes ----------
+
+def targets(run, ride, weeks=20, phase="Base"):
+    out, monday = [], date(2027, 1, 4)
+    for i in range(weeks):
+        d = monday + timedelta(7 * i)
+        for sport, load in (("Run", run), ("Ride", ride)):
+            if load:
+                out.append(Event(start_date_local=f"{d}T00:00:00", category="TARGET", type=sport, load_target=load))
+    out.append(Event(start_date_local="2027-01-04T00:00:00", end_date_local="2027-09-01T00:00:00", category="PLAN", tags=[phase]))
+    return out
+
+
+def new_plan(events=(), speed=2.6, today=date(2027, 1, 6), settings=None, **kw):
+    cfg = athlete_config(Settings(**settings or {}))
+    s = planner.season(list(events), cfg, speed, today, today, **kw)
+    return s, planner.generate(s, cfg, speed, today)
+
+
+@pytest.mark.parametrize("run, ride", [(60, 0), (120, 0), (300, 0), (0, 60), (0, 200), (0, 450), (80, 40), (150, 150), (250, 20), (40, 300)])
+@pytest.mark.parametrize("phase", ["Base", "Build", "Peak"])
+def test_derived_plans_are_safe_and_follow_the_targets(run, ride, phase):
+    plan, sessions = new_plan(targets(run, ride, phase=phase))
+    assert plan.source == "plan" and planner.check(sessions) == []
+    sports = {s.workout.sport for s in sessions}
+    assert ("Run" in sports) is bool(run) and ("Ride" in sports) is bool(ride)
+    for r in planner.weekly_rows(plan.weeks, sessions)[1:]:
+        assert 0.6 * r.week.target <= r.run_load + r.ride_load <= 1.3 * r.week.target, r
+        assert sum(s.workout.hard for s in sessions if planner._monday(s.day) == r.week.start) <= 3
+    assert all(s.day >= date(2027, 1, 6) for s in sessions)
+
+
+def test_nothing_personal_leaks_into_another_athletes_plan():
+    _, sessions = new_plan(targets(250, 200, phase="Build"))
+    text = "\n".join(s.workout.description for s in sessions) + "".join(about for about, _ in lib.POOL.values())
+    text += lib.quality_run(2.6, "half_10").description + lib.quality_run(2.6, "vo2_4x4").description
+    for mine in ("sub-2", " bpm", "145 lb", "./wp"):
+        assert mine not in text
+    assert "choose a weight" in text
+
+
+def test_without_an_annual_plan_recent_training_sets_the_load():
+    plan, sessions = new_plan(recent=(100, 0))
+    assert plan.source == "recent" and {s.workout.sport for s in sessions} & {"Run", "Ride"} == {"Run"}
+    assert [w.run_target for w in plan.targets[:4]] == [105, 110, 116, 85] and planner.check(sessions) == []
+    beginner, _ = new_plan()
+    assert beginner.targets[0].target < 80
+    rider, sessions = new_plan(can_run=False)
+    assert rider.targets[0].run_target == 0 and "Run" not in {s.workout.sport for s in sessions}
+    old = [e for e in targets(100, 0) if e.category == "TARGET"]          # a plan that ended long ago
+    assert new_plan(old, today=date(2028, 1, 5), recent=(100, 0))[0].source == "recent"
+
+
+@pytest.mark.parametrize("goal, days", [("5k", 40), ("half", 80), ("marathon", 120), ("ride", 100), ("10k", 3)])
+def test_goal_race_from_the_form_shapes_the_season(goal, days):
+    today = date(2027, 1, 6)
+    race = today + timedelta(days)
+    plan, sessions = new_plan(recent=(0, 200) if goal == "ride" else (200, 0), goal=goal, race_day=race)
+    assert planner.check(sessions) == [] and plan.races[planner._monday(race)].day == race
+    assert not any(s.workout.hard for s in sessions if -planner.RECOVERY[planner.RACES[goal].kind] <= (race - s.day).days <= 2)
+    assert not any(s.day == race for s in sessions) and (race.weekday() == 0 or any(s.day == race - timedelta(1) for s in sessions))
+    assert plan.program[planner._monday(race)].focus == "race" and [x.day for x in planner.explain(plan, today)] == [race]
+    if days > 30:
+        by = {w.start: w.target for w in plan.targets}
+        assert by[planner._monday(race)] < max(by.values()) * 0.7
+
+
+def test_several_races_shape_one_season():
+    plan, s = season(), make()
+    by = {x.name: x for x in planner.read_races(calendar(), START)}
+    assert planner.key_race(list(by.values())) == by["Marathon"] and by["Half"].target == "2:00:00" and by["Marathon"].target is None
+    assert planner.key_race([by["Marathon"], by["Half"].model_copy(update={"priority": "A"})]).name == "Half"
+    assert [x.name for x in plan.small] == ["Parkrun"] and len(plan.races) == 3
+    for race in by.values():
+        before, after = (1, planner.RECOVERY[race.kind] // 2) if race.priority == "C" else (2, planner.RECOVERY[race.kind])
+        assert not [x for x in s if x.workout.hard and -after <= (race.day - x.day).days <= before], race.name
+        assert not [x for x in s if x.day == race.day and x.workout.sport in ("Run", "Ride")]
+    # Never more than the calendar says, and in the marathon taper clearly less than before it.
+    assert all(w.target <= target.target + 1 for w, target in zip(plan.weeks, plan.targets))
+    load = {w.start: w.target for w in plan.weeks}
+    assert load[date(2027, 5, 24)] <= 0.5 * max(load.values()) + 1 and load[date(2027, 5, 17)] <= 0.6 * max(load.values()) + 1
+    names = lambda a, b: {x.workout.name for x in s if a <= x.day < b and x.slot == "run"}
+    assert any("Half-marathon pace" in n for n in names(date(2027, 2, 22), date(2027, 3, 31)))
+    assert not any("Half-marathon pace" in n for n in names(date(2027, 4, 1), date(2027, 6, 1)))
+    assert any("Marathon pace" in n for n in names(date(2027, 4, 12), date(2027, 5, 30)))
+
+
+def test_goal_paces_come_from_the_target_time_within_reason():
+    speed = lib.Speed(2.9)
+    speed.goals = planner.goal_speeds(planner.read_races(calendar(), START))
+    assert set(speed.goals) == {"half"} and speed.pace("half") == (99, 102) and "9:09 per mile" in lib.quality_run(speed, "half_10").description
+    speed.goals = {"half": 4.5, "marathon": 1.5}             # out of reach, or far too easy
+    assert speed.pace("half") == (99, 102) and speed.pace("marathon") == (74, 77)
+    speed.goals = {}
+    assert speed.pace("marathon") == lib.MP and "your goal" not in lib.quality_run(speed, "half_10").description
+
+
+def test_little_time_and_injuries_are_respected():
+    hours = {"start_weekly_hours": 4, "max_weekly_hours": 5, "gym": ["push"]}
+    plan, sessions = new_plan(targets(300, 200), settings=hours)
+    assert plan.targets[0].target == 500 and all(r.total_min <= 5.6 * 60 for r in planner.weekly_rows(plan.weeks, sessions))
+    assert {s.workout.kind for s in sessions if s.slot == "gym"} == {"gym_push"}
+    _, sessions = new_plan(targets(200, 200, phase="Build"), settings={"avoid": ["runs", "heavy-legs"]})
+    assert not any(s.workout.sport == "Run" or s.workout.kind == "gym_legs" for s in sessions)
+    _, sessions = new_plan(targets(200, 200, phase="Build"), settings={"avoid": ["fast-runs"]})
+    assert {s.workout.kind for s in sessions if s.workout.sport == "Run"} == {"easy_run", "long_run"}
+
+
+def test_storage_round_trip_is_one_compact_private_file(monkeypatch, tmp_path):
+    import pyarrow.parquet as pq
+    from workout_planner import state as st
+    monkeypatch.setattr(st, "DATA", tmp_path)
+    monkeypatch.setattr(st, "ATHLETES", tmp_path / "athletes.parquet")
+    assert st.athletes() == [] and st.load("i1") == State()
+    event = {"day": "2027-01-05", "sport": "Run", "name": "Easy", "description": "- Easy 40m 76-83% Pace\n\u00e9"}
+    full = State(**{"approved": True, "until": "2027-01-10", "location": {"name": "X", "lat": 1.5, "lon": -2.0, "tz": "UTC"},
+            "settings": {"timezone": "UTC", "publish_from": "2027-01-04", "days": CFG.days, "gym": [], "signed_up": True, "goal": "half",
+                         "race_day": "2027-05-01", "run_hours": 0.0, "avoid": ["runs"], "lifts": {"bench": 150.0}, "injuries": "knee"},
+            "choices": {"wp:2027-01-05:run": {"pick": "easy-run", "miles": 5.0, "indoor": False}, "wp:2027-01-06:ride": {"pick": "rest"}},
+            "added": [{"date": "2027-01-07", "slot": "extra1", "pick": "push", "auto": True}], "moves": {"wp:2027-01-05:run": "2027-01-06"},
+            "impromptu": [{"date": "2027-01-04", "sport": "squash", "minutes": 60, "rpe": 8, "load": 100, "tracked": False}],
+            "lifts": [{"date": "2027-01-04", "exercise": "bench", "sets": [[130.0, 8], [0.0, 6]], "rpe": None}],
+            "sick": [{"start": "2027-01-01", "end": None, "fever": True, "note": ""}],
+            "pushed": {"wp:2027-01-05:run": {"sent": event, "stored": {"day": "2027-01-05"}}}})
+    st.save("i1", full)
+    st.save("i2", State())
+    st.save("i1", full)
+    assert st.load("i1") == full and st.load("i2") == State() and st.athletes() == ["i1", "i2"]
+    assert [p.name for p in tmp_path.iterdir() if p.suffix != ".lock"] == ["athletes.parquet"]
+    assert pq.ParquetFile(st.ATHLETES).num_row_groups == 1 and st.ATHLETES.stat().st_mode & 0o777 == 0o600
+    assert st.query("SELECT athlete, len(lifts) AS n FROM athletes ORDER BY 1") == [{"athlete": "i1", "n": 1}, {"athlete": "i2", "n": 0}]
+    import pyarrow as pa                                     # a file from before a field existed still loads
+    pq.write_table(pa.table({"athlete": ["i3"], "approved": [True]}), st.ATHLETES)
+    assert st.load("i3") == State(approved=True)
+    st.save("i1", full)
+    assert st.load("i1") == full and st.load("i3").approved
+    st.remove("i3")
+    assert st.athletes() == ["i1"]
+
+
+def test_the_models_refuse_what_does_not_fit():
+    form = {"days": CFG.days, "gym": ["push"], "start_hours": 5, "max_hours": 8}
+    assert actions.checked(SignUp, **form, lifts={"bench": {"weight": 100, "reps": 5}}).lifts["bench"].reps == 5
+    for wrong in ({"start_hours": 9}, {"max_hours": 40}, {"gym": ["arms"]}, {"goal": "ultra"}, {"run_hours": -1}, {"avoid": ["everything"]},
+                  {"days": {**CFG.days.model_dump(), "long": 7}}, {"lifts": {"curl": {"weight": 20, "reps": 5}}}, {"typo": 1}):
+        with pytest.raises(actions.Refused):
+            actions.checked(SignUp, **{**form, **wrong})
+    with pytest.raises(ValueError):
+        CFG.days.long = 3                                   # settings are replaced, never edited
+    with pytest.raises(ValueError):
+        State().until = "someday"                           # what is stored checks every change
+    assert athlete_config(Settings(gym=[])).gym == () and len(athlete_config(Settings()).gym) == 3      # none chosen is not the same as not asked
+
+
+def test_changing_the_answers_later_keeps_what_was_left_out(monkeypatch):
+    from types import SimpleNamespace as NS
+    old = Settings(signed_up=True, goal="half", run_hours=3, ride_hours=0, lifts={"bench": 150})
+    app = NS(state=State(settings=old), today=START, base=lambda: [], read_lifts=lambda: None, plan_season=lambda: None)
+    monkeypatch.setattr(actions, "finish", lambda app, m: m)
+    form = {"days": CFG.days, "gym": [], "start_hours": 5, "max_hours": 8}
+    actions.settings(app, SignUp(**form, lifts={"squat": {"weight": 200, "reps": 1}}))
+    s = app.state.settings
+    assert (s.goal, s.run_hours, s.ride_hours, s.gym, s.lifts) == ("half", 3, 0, [], {"bench": 150, "squat": 200})
+    for wrong in ({"run_hours": 0}, {"race_day": START}, {"race_day": START + timedelta(400)}, {"goal": "ride", "race_day": START + timedelta(60)}):
+        with pytest.raises(actions.Refused):
+            actions.settings(app, SignUp(**{**form, **wrong}))
+    app.state = State()
+    with pytest.raises(actions.Refused, match="Fill in your city"):
+        actions.settings(app, SignUp(**form))
+    with pytest.raises(actions.Refused, match="Settings tab"):
+        actions.upload(app)
+
+
+def test_places_are_suggested_and_a_picked_one_is_used_as_it_is(monkeypatch):
+    from types import SimpleNamespace as NS
+    from workout_planner import weather
+    row = {"name": "Boston", "latitude": 42.4, "longitude": -71.1, "timezone": "America/New_York", "admin1": "Massachusetts", "country_code": "US"}
+    monkeypatch.setattr(weather.requests, "get", lambda *a, **k: NS(raise_for_status=lambda: None, json=lambda: {"results": [row, {**row, "latitude": 1}]}))
+    found = weather.search("Bos")
+    assert [(p.name, p.lat) for p in found] == [("Boston, Massachusetts, US", 42.4)] and weather.geocode("Bos") == found[0]
+    monkeypatch.setattr(weather.requests, "get", lambda *a, **k: NS(raise_for_status=lambda: None, json=lambda: {}))
+    assert weather.search("zz") == []
+    app = NS(state=State(), athlete="i1", save=lambda: None)
+    monkeypatch.setattr(actions, "App", lambda who: app)
+    monkeypatch.setattr(actions, "finish", lambda app, m: m)
+    assert actions.location(app, found[0]) == "Weather now follows Boston, Massachusetts, US" and app.state.location == found[0]
+    with pytest.raises(actions.Refused, match="No place"):
+        actions.location(app, "zz")
+
+
+# ---------- fitness tests ----------
+
+def test_a_fatigue_test_opens_the_session_and_keeps_its_length():
+    from workout_planner.app import fatigue_tests
+    from workout_planner.models import SportSettings
+    speed = lib.Speed(2.926)
+    run = SportSettings(types=["Run"], threshold_pace=2.926, sft_type="PACE", sft_duration=180, sft_target_percent=105)
+    speed.tests = fatigue_tests([run, SportSettings(types=["Ride"], ftp=189, sft_type="POWER", sft_target_percent=105)])
+    assert (speed.tests["Run"].label, speed.tests["Ride"].label) == ("8:44 per mile", "198 W")
+    for w in (lib.long_run(speed, 8), lib.easy_run(speed, 40), lib.easy_run(speed, 30, strides=4), lib.quality_run(speed, "vo2_1min"),
+              lib.ride(40), lib.ride(60, tempo=True), lib.vo2_ride()):
+        new = lib.with_fatigue_test(w, speed)
+        steps = [x for x in new.description.splitlines() if x.startswith("- ")]
+        assert "Fatigue test, steady 3m 104-106%" in steps[1] and lib.STRAP in new.description and w.coaching in new.description
+        assert new.blocks[0][1][0].seconds <= 1800 and -2 <= new.minutes - w.minutes <= 6      # Intervals.icu looks in the first 30 min
+        assert (new.kind, new.hard, new.sport) == (w.kind, w.hard, w.sport) and not lib.can_test(new)
+    assert not any(map(lib.can_test, (lib.mobility(), lib.rest_day(), lib.ftp_test(), lib.threshold_test_run(speed))))
+    # a fixed test pace stays the same when the threshold improves; a sport without the test set up has none
+    faster = run.model_copy(update={"threshold_pace": 3.07, "sft_threshold_pace": 2.926})
+    assert fatigue_tests([faster])["Run"] == speed.tests["Run"].model_copy(update={"percent": 100})
+    assert not fatigue_tests([run.model_copy(update={"sft_type": "NONE"}), SportSettings(types=["Ride"], sft_type="POWER")])
+
+
+def test_adding_and_removing_a_fatigue_test(monkeypatch):
+    from types import SimpleNamespace as NS
+    s = next(x for x in make() if x.workout.sport == "Run")
+    speed = lib.Speed(SPEED)
+    app = NS(state=State(), today=START, speed=speed, cfg=CFG, chosen=lambda: [s])
+    monkeypatch.setattr(actions, "finish", lambda app, m: m)
+    with pytest.raises(actions.Refused, match="Submaximal Fatigue Test"):
+        actions.fatigue_test(app, s.day)
+    speed.tests = {"Run": 1}
+    assert "added a fatigue test" in actions.fatigue_test(app, s.day) and app.state.tests == [s.key]
+    with pytest.raises(actions.Refused, match="already"):
+        actions.fatigue_test(app, s.day)
+    actions.fatigue_test(app, s.day, on=False)
+    assert app.state.tests == []
+    app.cfg = CFG.model_copy(update={"avoid": ("fast-runs",)})
+    for wrong in (lambda: actions.fatigue_test(app, s.day), lambda: actions.fatigue_test(app, s.day + timedelta(300)),
+                  lambda: actions.can_do(NS(can_run=True, speed=speed, cfg=app.cfg), "threshold-test-run")):
+        with pytest.raises(actions.Refused):
+            wrong()
+    assert actions.selection("ftp-test-20").indoor is True and actions.selection("ftp-test-20", indoor=False).indoor is False

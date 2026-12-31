@@ -1,0 +1,64 @@
+# Coaching defaults for every athlete; days, hours and gym can be changed per athlete on the Settings tab.
+# Your own values (domain, location) go in config.local.toml, secrets in .env; git ignores both.
+[athlete]
+timezone = "America/New_York"   # the host runs in another zone; all dates use this one
+
+[plan]
+# "marathon": keep the plan's combined weekly load, shift some of it from Ride to Run.
+# "as_written": honour the separate Run and Ride targets exactly (50/50).
+profile = "marathon"
+start_weekly_hours = 7.5        # total including gym, growing 15 min a week up to the maximum
+max_weekly_hours = 9.5
+max_ride_minutes = 180
+swap_window_days = 7
+
+[days]                          # 0=Mon .. 6=Sun
+push = 0
+quality = 1
+pull = 2
+easy = 2
+legs = 3
+ride = 3
+rest = 4
+long = 5
+ride_long = 6
+extra_easy = 0                  # only used from the seventh week
+
+[guardrails]
+max_total_step = 1.20           # a week may exceed the 4-week average load by this much
+max_run_step = 1.25
+form_floor = -25                # CTL-ATL below this downgrades the next hard session
+load_tolerance = 1.05           # projected week may exceed plan by 5% before trimming
+hrv_drop = 0.85                 # 3-day mean vs 28-day mean
+rhr_rise = 5                    # bpm, 3-day mean above 28-day mean
+
+[location]                      # change while travelling with: wp location "Miami"
+name = "New York, NY"
+lat = 40.71
+lon = -74.01
+
+[weather]
+winter_months = [11, 12, 1, 2, 3]
+
+[weather.run]
+min_c = 0
+max_c = 25
+sunny_only = true               # false also allows dry, overcast days
+max_rain_chance = 30
+winter_window = [12, 17]        # gym in the morning, run while the sun is out
+summer_window = [6, 10]
+
+[weather.ride]
+min_c = 16
+max_c = 35
+sunny_only = false
+max_rain_chance = 30
+winter_window = [9, 17]
+summer_window = [6, 20]
+
+[web]
+host = "0.0.0.0"      # reachable on the home network, IPv4 only
+port = 8090           # once there is a certificate this only redirects to the secure address
+https_port = 8443
+domain = ""           # the DuckDNS name for HTTPS; set both in config.local.toml
+public = ""           # the name on the internet, through the Cloudflare Tunnel in deploy/; needs WP_ATHLETES in .env

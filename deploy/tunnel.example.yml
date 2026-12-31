@@ -1,0 +1,12 @@
+# Cloudflare Tunnel for the planner's public name, and nothing else on this machine. Fill in and install as /etc/cloudflared/workout-planner.yml.
+tunnel: 00000000-0000-0000-0000-000000000000
+ingress:
+  - hostname: planner.example.com
+    service: https://localhost:8443
+    originRequest:
+      originServerName: your-name.duckdns.org        # the name on the planner's own certificate
+      access:                                        # refuse whatever did not pass the Cloudflare login
+        required: true
+        teamName: your-team
+        audTag: ["the Access application's audience tag"]
+  - service: http_status:404

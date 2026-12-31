@@ -1,0 +1,577 @@
+"""Everything the athlete can do. The CLI, the HTTP API and the web page all call these.
+
+Each action checks its input, changes the state, saves it and pushes the result. A refused
+action raises Refused and changes nothing.
+"""
+import re
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from pydantic import ValidationError
+
+from . import library as lib
+from . import planner, strength, sync, weather
+from .adapt import LOAD_PER_HOUR, _monday, impromptu_load
+from .app import App
+from .config import athlete_config
+from .models import (Activity, Added, CalendarView, Card, Counts, DayWeather, Entry, ExtraSport, GymLine, Illness, LiftLog, LiftView, Option,
+                     Outcome, Pick, PlannedEvent, SeasonWeek, SettingsView, View, Wellness)
+
+D = date.fromisoformat
+DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+GYM = ("push", "pull", "legs")
+RUNS = [k for k in lib.POOL if k.endswith("run") or k in ("strides", "vo2-4x4", "half-pace", "hills")]
+FTP = ("ftp-test-20", "ftp-test-ramp")
+EXERCISES = [*strength.MAIN, *strength.ACC]
+
+
+class Refused(ValueError):
+    """The request cannot be done, with a reason fit to show the athlete."""
+
+    def __init__(self, message, can_force=False):
+        super().__init__(message)
+        self.can_force = can_force
+
+
+def checked(model, **fields):
+    """Build a model from what the athlete typed; a mistake is told in words."""
+    try:
+        return model(**fields)
+    except ValidationError as e:
+        x = e.errors()[0]
+        where, what = " ".join(str(p) for p in x["loc"]).replace("_", " "), x["msg"].removeprefix("Value error, ")
+        raise Refused(f"{where.capitalize()}: {what[0].lower()}{what[1:]}." if where else what + ".")
+
+
+def parse_day(text, today):
+    if isinstance(text, date):
+        return text
+    t = text.lower()
+    if t in ("today", "tomorrow", "yesterday"):
+        return today + timedelta({"today": 0, "tomorrow": 1, "yesterday": -1}[t])
+    if t[:3] in DAYS and not t[0].isdigit():
+        return today + timedelta((DAYS.index(t[:3]) - today.weekday()) % 7)
+    try:
+        return D(t)
+    except ValueError:
+        raise Refused(f"Cannot read the date {text!r}. Use today, tomorrow, sat or YYYY-MM-DD.")
+
+
+def entry(sets, rpe=None):
+    try:
+        return Entry(sets=sets, rpe=rpe)
+    except ValidationError:
+        raise Refused("Give at least one set, with 1-100 reps and a weight up to 1000 lb. RPE goes from 1 to 10.")
+
+
+def parse_sets(tokens):
+    """135x8 135x7 @8 as an Entry. Bodyweight is written bwx6."""
+    sets, rpe = [], None
+    for t in tokens:
+        if m := re.fullmatch(r"@(\d+(?:\.5)?)", t):
+            rpe = float(m[1])
+        elif m := re.fullmatch(r"(bw|\d+(?:\.\d+)?)x(\d+)", t.lower()):
+            sets.append((0 if m[1] == "bw" else float(m[1]), int(m[2])))
+        else:
+            raise Refused(f"Cannot read {t!r}. Write sets as 135x8 135x7, bodyweight as bwx6, effort as @8.")
+    return entry(sets, rpe)
+
+
+def find(app, day, slot=None, choice=None, past=False):
+    here = [s for s in app.chosen() if s.day == day and (slot is None or s.slot == slot)]
+    if len(here) > 1 and choice:       # a gym choice replaces the gym session, a run or ride the other one
+        same = [s for s in here if (s.slot == "gym") == (choice in GYM)]
+        here = same or here
+    if len(here) > 1:
+        raise Refused(f"{day} has several sessions; say which slot: " + ", ".join(s.slot for s in here))
+    if not here:
+        raise Refused(f"Nothing to change on {day}. Add a session there instead.")
+    if day < app.today and not past:
+        raise Refused("That day has passed.")
+    return here[0]
+
+
+def push(app, write, message=""):
+    sessions, notes = app.current()
+    d = sync.diff(app.window(sessions), app.events, app.state.pushed, app.today)
+    out = Outcome(message=message, notes=notes, warnings=planner.check([s for s in sessions if s.day >= app.today]), kept=d.kept,
+                  counts=Counts(create=len(d.create), update=len(d.update), remove=len(d.delete), same=d.same))
+    if write:
+        now = datetime.now(ZoneInfo(app.cfg.athlete.timezone))
+        out.problems = sync.apply(app.client, d, app.state, app.save, now)
+        out.written = True
+    return out
+
+
+def finish(app, message):
+    app.save()
+    return push(app, app.state.approved, message)
+
+
+def selection(choice, minutes=None, miles=None, indoor=None):
+    if choice not in lib.POOL:
+        raise Refused(f"No workout called {choice!r}.")
+    if minutes is not None and not 10 <= minutes <= 300:
+        raise Refused("Minutes must be between 10 and 300.")
+    if choice == "tempo-ride" and minutes is not None and minutes < 50:
+        raise Refused("A tempo ride needs at least 50 minutes. Pick an easy ride for less.")
+    if miles is not None and not 1 <= miles <= 20:
+        raise Refused("Miles must be between 1 and 20.")
+    if choice in FTP and indoor is None:      # on the trainer unless told otherwise
+        indoor = True
+    return Pick(pick=choice, minutes=minutes, miles=miles, indoor=indoor)
+
+
+def can_do(app, choice):
+    if not app.can_run and choice in RUNS:
+        raise Refused("Runs need your threshold pace. Set it in Intervals.icu under Settings, Run, then reload.")
+    if choice.startswith("fatigue-test-"):
+        can_fatigue_test(app, choice.removeprefix("fatigue-test-").capitalize())
+    if choice == "threshold-test-run":
+        fast_enough(app)
+
+
+def fast_enough(app):
+    if {"runs", "fast-runs"} & set(app.cfg.avoid):
+        raise Refused("You told the planner to leave out fast running. Change that on the Settings tab first.")
+
+
+def can_fatigue_test(app, sport):
+    if sport not in app.speed.tests:
+        raise Refused(f"Intervals.icu is not set to look for this test. Under Settings, {sport}, Submaximal Fatigue Test, choose "
+                      f"{'Pace' if sport == 'Run' else 'Power'} and make sure your {'threshold pace' if sport == 'Run' else 'FTP'} is filled in.")
+    if sport == "Run":
+        fast_enough(app)
+
+
+def _untest(app, s):
+    app.state.tests = [k for k in app.state.tests if k != s.key]
+
+
+def fatigue_test(app, day, slot=None, on=True):
+    """Add the submaximal fatigue test to a planned run or ride, or take it out again."""
+    day = parse_day(day, app.today)
+    if day < app.today:
+        raise Refused("That day has passed.")
+    here = [s for s in app.chosen() if s.day == day and slot in (None, s.slot) and s.workout.sport in ("Run", "Ride")]
+    if not here:
+        raise Refused(f"There is no run or ride on {day} to change. Add one there instead.")
+    if len(here) > 1:
+        raise Refused(f"{day} has several sessions; say which slot: " + ", ".join(s.slot for s in here))
+    s = here[0]
+    if not on:
+        if s.key not in app.state.tests:
+            raise Refused(f"No fatigue test was added to {s.workout.name}.")
+        _untest(app, s)
+        return finish(app, f"{day}: {s.workout.name} without the fatigue test")
+    can_fatigue_test(app, s.workout.sport)
+    if s.key in app.state.tests or not lib.can_test(s.workout):
+        raise Refused(f"{s.workout.name} already holds a test, or does not start easily enough for one.")
+    app.state.tests = [*app.state.tests, s.key]
+    return finish(app, f"{day}: added a fatigue test to {s.workout.name}. Wear your heart-rate strap.")
+
+
+def swap(app, day, choice, slot=None, minutes=None, miles=None, indoor=None):
+    day = parse_day(day, app.today)
+    s = find(app, day, slot, choice)
+    if choice == "original":
+        _untest(app, s)
+        app.state.choices.pop(s.key, None)
+        app.state.moves.pop(s.key, None)
+        return finish(app, f"{day}: back to the plan")
+    can_do(app, choice)
+    _untest(app, s)
+    app.state.choices[s.key] = selection(choice, minutes, miles, indoor)
+    return finish(app, f"{day}: {s.workout.name} -> {app.build(app.state.choices[s.key], day).name}")
+
+
+def _add_session(app, day, choice, auto=False):
+    n = 1 + max((int(x.slot[5:]) for x in app.state.added if x.date == day), default=0)
+    app.state.added.append(Added(date=day, slot=f"extra{n}", auto=auto, **choice.model_dump()))
+
+
+def add(app, day, choice, minutes=None, miles=None, indoor=None):
+    day = parse_day(day, app.today)
+    if day < app.today:
+        raise Refused("That day has passed. Log it as an unplanned session instead.")
+    if day > app.until:
+        raise Refused(f"The plan is only published through {app.until}. Generate the following week first.")
+    if choice == "rest":
+        raise Refused("A rest day cannot be added. Skip the session instead.")
+    can_do(app, choice)
+    _add_session(app, day, selection(choice, minutes, miles, indoor))
+    return finish(app, f"{day}: added {choice}")
+
+
+def skip(app, day, slot=None):
+    day = parse_day(day, app.today)
+    s = find(app, day, slot)
+    _untest(app, s)
+    extra = next((x for x in app.state.added if x.date == s.origin and x.slot == s.slot), None)
+    if extra:                       # an added session simply disappears
+        app.state.added.remove(extra)
+        app.state.choices.pop(s.key, None)
+        app.state.moves.pop(s.key, None)
+        return finish(app, f"{day}: removed {s.workout.name}")
+    app.state.choices[s.key] = Pick(pick="rest")
+    return finish(app, f"{day}: skipped {s.workout.name}. The load is dropped, not made up later.")
+
+
+def _relocate(app, moves, force, message):
+    if any(d < app.today for _, d in moves):
+        raise Refused("Cannot move a session into the past.")
+    if any(d > app.until for _, d in moves):
+        raise Refused(f"The plan is only published through {app.until}. Generate the following week first.")
+    before = set(planner.check(app.chosen()))
+    for s, d in moves:
+        if d == s.origin:
+            app.state.moves.pop(s.key, None)
+        else:
+            app.state.moves[s.key] = d
+    problems = [p for p in planner.check(app.chosen()) if p not in before]
+    if problems and not force:
+        raise Refused("Not moved, because: " + "; ".join(problems) + ". You can force it.", True)
+    return finish(app, message)
+
+
+def move(app, day, to, slot=None, force=False):
+    day, to = parse_day(day, app.today), parse_day(to, app.today)
+    s = find(app, day, slot, past=_monday(day) == app.monday)
+    return _relocate(app, [(s, to)], force, f"Moved {s.workout.name} from {day} to {to}")
+
+
+def switch(app, one, two, force=False):
+    one, two = parse_day(one, app.today), parse_day(two, app.today)
+    if min(one, two) < app.today:
+        raise Refused("Both days must be today or later.")
+    if one == two:
+        raise Refused("Pick two different days.")
+    moves = [(s, two if s.day == one else one) for s in app.chosen() if s.day in (one, two)]
+    return _relocate(app, moves, force, f"Switched everything on {one} and {two}")
+
+
+def _happened(app, day):
+    day = parse_day(day, app.today)
+    if day > app.today:
+        raise Refused("Log a session on or after the day it happened.")
+    return day
+
+
+def log(app, sport, minutes, rpe, day="today", tracked=False):
+    day, sport = _happened(app, day), sport.strip()
+    if not 1 <= len(sport) <= 40:
+        raise Refused("Name the sport in up to 40 characters.")
+    if not 1 <= minutes <= 1440:
+        raise Refused("Minutes must be between 1 and 1440.")
+    if rpe not in LOAD_PER_HOUR:
+        raise Refused("RPE must be a whole number from 1 to 10.")
+    load = impromptu_load(minutes, rpe)
+    app.state.impromptu.append(ExtraSport(date=day, sport=sport, minutes=minutes, rpe=rpe, load=load, tracked=tracked))
+    return finish(app, f"Logged {sport} {minutes} min at RPE {rpe}: load {load}")
+
+
+def delete_log(app, index, expect=None):
+    """Remove one unplanned session by its position; `expect` guards against a page that is out of date."""
+    if not 0 <= index < len(app.state.impromptu) or expect not in (None, app.state.impromptu[index]):
+        raise Refused("That log entry no longer exists.")
+    x = app.state.impromptu.pop(index)
+    return finish(app, f"Removed {x.sport} from {x.date}")
+
+
+def _put_lift(app, exercise, did, day):
+    if exercise not in EXERCISES:
+        raise Refused(f"No exercise called {exercise!r}.")
+    app.state.lifts = [x for x in app.state.lifts if not (x.exercise == exercise and x.date == day)]
+    app.state.lifts.append(LiftLog(date=day, exercise=exercise, sets=did.sets, rpe=did.rpe))
+    app.read_lifts()
+
+
+def gym_session_on(app, day):
+    """push, pull or legs if one is on the calendar that day."""
+    return next((s.workout.kind[4:] for s in app.chosen() if s.day == day and s.workout.kind.startswith("gym_")), None)
+
+
+def gym(app, day, entries, session=None):
+    """Save results; logging an exercise again on the same day replaces it.
+
+    entries: {exercise: Entry}
+    """
+    day = _happened(app, day)
+    if not entries:
+        raise Refused("Nothing to save. Fill in at least one set.")
+    for exercise, did in entries.items():
+        _put_lift(app, exercise, did, day)
+    if day >= app.start and not gym_session_on(app, day):      # results need an event to live in
+        which = session or next(k for k, v in strength.SESSIONS.items() if next(iter(entries)) in v.exercises)
+        _add_session(app, day, Pick(pick=which), auto=True)
+    return finish(app, f"Saved {len(entries)} exercise{'s' if len(entries) != 1 else ''} for {day}")
+
+
+def _drop_auto_session(app, day):
+    if any(x.date == day for x in app.state.lifts):
+        return
+    for x in [x for x in app.state.added if x.date == day and x.auto]:
+        app.state.added.remove(x)
+        app.state.choices.pop(f"wp:{day}:{x.slot}", None)
+
+
+def delete_lift(app, day, exercise):
+    day = parse_day(day, app.today)
+    keep = [x for x in app.state.lifts if not (x.exercise == exercise and x.date == day)]
+    if len(keep) == len(app.state.lifts):
+        raise Refused(f"No {exercise} logged on {day}.")
+    app.state.lifts = keep
+    _drop_auto_session(app, day)
+    app.read_lifts()
+    return finish(app, f"Removed {exercise} from {day}")
+
+
+def unlog(app, day):
+    day = parse_day(day, app.today)
+    gone = [x for logs in (app.state.lifts, app.state.impromptu) for x in logs if x.date == day]
+    if not gone:
+        raise Refused(f"Nothing logged on {day}.")
+    app.state.lifts = [x for x in app.state.lifts if x.date != day]
+    app.state.impromptu = [x for x in app.state.impromptu if x.date != day]
+    _drop_auto_session(app, day)
+    app.read_lifts()
+    return finish(app, f"Removed {len(gone)} log entries from {day}")
+
+
+def sick(app, start="today", until=None, fever=False, note=""):
+    start = parse_day(start, app.today)
+    if start > app.today:
+        raise Refused("The start cannot be in the future.")
+    end = parse_day(until, app.today) if until else None
+    if end and not start <= end <= app.today:
+        raise Refused("The last day must be between the start and today. Leave it out if you are still ill.")
+    if any(not x.end for x in app.state.sick):
+        raise Refused("You are already marked as ill. Mark yourself well first.")
+    app.state.sick.append(Illness(start=start, end=end, fever=fever, note=note[:200]))
+    advice = " With a fever, do no training at all; see a doctor if it lasts or you feel chest symptoms." if fever else ""
+    return finish(app, f"Ill from {start}" + (f" to {end}." if end else ". Mark yourself well when symptoms are gone.") + advice)
+
+
+def well(app, last="today"):
+    at = next((i for i, x in enumerate(app.state.sick) if not x.end), None)
+    if at is None:
+        raise Refused("You are not marked as ill.")
+    last = parse_day(last, app.today)
+    if not app.state.sick[at].start <= last <= app.today:
+        raise Refused("The last day of symptoms must be between the start and today.")
+    app.state.sick[at] = app.state.sick[at].model_copy(update={"end": last})
+    return finish(app, f"Last day of symptoms {last}. Training ramps back up gradually.")
+
+
+def delete_sick(app, index, expect=None):
+    if not 0 <= index < len(app.state.sick) or expect not in (None, app.state.sick[index]):
+        raise Refused("That illness entry no longer exists.")
+    x = app.state.sick.pop(index)
+    return finish(app, f"Removed the illness from {x.start}")
+
+
+def location(app, place, message=None):
+    """place: a name to look up, or a Place."""
+    try:
+        app.state.location = weather.geocode(place) if isinstance(place, str) else place
+    except ValueError as e:
+        raise Refused(str(e))
+    app.save()
+    return finish(App(app.athlete), (message + ". " if message else "") + f"Weather now follows {app.state.location.name}")
+
+
+DAY_OF = {"quality": "Key run or ride", "easy": "Easy run", "extra_easy": "Second easy run, from week 7", "long": "Long run", "ride": "Short ride",
+          "ride_long": "Long ride", "push": "Gym: push", "pull": "Gym: pull", "legs": "Gym: legs", "rest": "Rest and mobility"}
+
+
+GOALS = {"fitness": "General fitness", "5k": "5 km race", "10k": "10 km race", "half": "Half marathon", "marathon": "Marathon", "ride": "Cycling event"}
+AVOID = {"runs": "All running", "fast-runs": "Fast running", "heavy-legs": "Heavy squats and deadlifts"}
+
+
+def settings(app, form):
+    """Save the sign-up form (a SignUp) and rebuild the plan from it."""
+    s, first_time, city = app.state.settings, not app.state.settings.signed_up, form.city.strip() if isinstance(form.city, str) else form.city
+    if first_time and (not city or form.goal is None or form.run_hours is None or form.ride_hours is None):
+        raise Refused("Fill in your city, your goal and how much you run and ride now.")
+    goal = form.goal or s.goal
+    run, ride = (old if new is None else new for old, new in ((s.run_hours, form.run_hours), (s.ride_hours, form.ride_hours)))
+    if run == 0 and ride == 0:
+        raise Refused("Plan at least one of running and riding: give it some hours, even 0.5.")
+    if form.race_day and not app.today < form.race_day <= app.today + timedelta(366):
+        raise Refused("The race day must be within the next year.")
+    if form.race_day and goal in planner.RACES and (ride if planner.RACES[goal].sport == "Ride" else run) == 0:
+        raise Refused("Your goal needs a sport you gave 0 hours.")
+    before = set() if first_time else set(planner.check(app.base()))
+    new = {"days": form.days, "gym": [x for x in GYM if x in form.gym], "start_weekly_hours": form.start_hours, "max_weekly_hours": form.max_hours,
+           "avoid": form.avoid, "injuries": form.injuries.strip(), "signed_up": True,
+           "goal": goal, "race_day": form.race_day if goal != "fitness" else None, "run_hours": run, "ride_hours": ride,
+           "lifts": {**s.lifts, **{ex: round(strength.e1rm(x.weight, x.reps)) for ex, x in form.lifts.items()}}}
+    app.state.settings = s.model_copy(update=new)
+    app.cfg = athlete_config(app.state.settings)
+    app.read_lifts()
+    app.plan_season()
+    if problems := [p for p in planner.check(app.base()) if p not in before and p[:10] >= str(app.today)]:
+        raise Refused("Not saved. These days do not fit together: " + "; ".join(sorted({p.split(": ", 1)[-1] for p in problems})))
+    return location(app, city, "Settings saved") if city else finish(app, "Settings saved")
+
+
+def review(app):
+    """What happened this week against the plan, as lines of text."""
+    done = sum(v for d, v in app.actual.items() if _monday(d) == app.monday)
+    lines = [f"This week so far: load {done:.0f}"]
+    so_far = app.summary.get(app.monday)
+    for c in so_far and so_far.byCategory or []:
+        if c.count and not c.training_load:
+            lines.append(f"{c.count} {c.category} recorded without any load. If it was hard, log it by hand.")
+    sessions = app.chosen()
+    for s in sessions:
+        w = s.workout
+        if app.monday <= s.day < app.today and w.load and not app.actual.get(s.day):
+            lines.append(f"Missed {s.day:%a} {w.name}")
+            hard = [x.day for x in sessions if x.workout.hard and x.day >= app.today]
+            free = [app.today + timedelta(n) for n in range(7 - app.today.weekday())
+                    if all(abs((app.today + timedelta(n) - h).days) > 1 for h in hard)]
+            if w.hard and free:
+                lines.append(f"It still fits on {free[0]:%a %d %b}: move it there if you want it.")
+    return lines
+
+
+def refresh(app):
+    lines = review(app)
+    if app.until - app.today < timedelta(4):
+        lines.append(f"Published until {app.until}. Generate the following week.")
+    return push(app, app.state.approved, "\n".join(lines))
+
+
+def next_week(app):
+    lines, target = review(app), app.monday + timedelta(13)
+    if app.until >= target:
+        lines.append(f"Already generated through {app.until}. Refreshed it with the latest data.")
+    else:
+        app.until = target
+        app.state.until = target
+        app.save()
+        lines.append(f"Generated through Sunday {target}")
+    return push(app, app.state.approved, "\n".join(lines))
+
+
+def start_over(app):
+    """Delete every upcoming workout this planner made and generate the current week again.
+
+    Logs of what happened (gym, sport, illness), completed workouts and the annual plan stay.
+    """
+    gone = [e for e in app.events if (e.external_id or "").startswith(sync.PREFIX)
+            and e.day >= app.today and not e.paired_activity_id]
+    app.until = app.monday + timedelta(6)
+    app.state.until, app.state.choices, app.state.moves, app.state.tests = app.until, {}, {}, []
+    app.state.added = [x for x in app.state.added if x.auto]
+    kept = {e.external_id for e in app.events if e.external_id} - {e.external_id for e in gone}
+    for e in gone:
+        app.client.delete_event(e.id)
+        app.events.remove(e)
+        app.state.pushed.pop(e.external_id, None)
+        app.save()
+    # Forget workouts deleted by hand too, so they come back.
+    app.state.pushed = {k: v for k, v in app.state.pushed.items() if k in kept}
+    return finish(app, f"Deleted {len(gone)} planned workouts and generated this week again, through {app.until}")
+
+
+def upload(app):
+    """The first upload approves the schedule; from then on every action writes at once."""
+    if not app.state.settings.signed_up:
+        raise Refused("Fill in the form on the Settings tab first, so the plan fits you.")
+    out = push(app, True, "Uploaded")
+    if not out.problems:
+        app.state.approved = True
+        app.save()
+    return out
+
+
+def recorded(a):
+    """One completed activity for showing. Activities that came from Strava are empty in the API."""
+    metres, seconds, run = a.distance or 0, a.moving_time or 0, "Run" in (a.type or "")
+    pace = seconds / 60 / (metres / 1609.34) if run and metres > 100 else None
+    return Activity(id=str(a.id), day=a.start_date_local[:10], at=a.start_date_local[11:16],
+                    name=a.name or f"Activity from {(a.source or 'elsewhere').title()}, no details available", sport=a.type or "",
+                    minutes=round(seconds / 60), miles=round(metres / 1609.34, 2), load=a.icu_training_load,
+                    pace=f"{int(pace + 1 / 120)}:{round(pace * 60) % 60:02}" if pace else None, hr=a.average_heartrate,
+                    watts=a.icu_average_watts, event=a.paired_event_id)
+
+
+def calendar(client, first, last):
+    """What the Intervals.icu calendar holds, planned and done, straight from the account."""
+    first, last = parse_day(first, D("2000-01-01")), parse_day(last, D("2000-01-01"))
+    if not 0 <= (last - first).days <= 62:
+        raise Refused("Ask for at most two months.")
+    done = [recorded(a) for a in client.activities(first, last)]
+    matched = {a.event for a in done}
+    planned = [PlannedEvent(id=e.id, day=e.day, name=e.name or e.category.replace("_", " ").capitalize(), sport=e.type or "", category=e.category,
+                            minutes=round((e.moving_time or 0) / 60), miles=round((e.distance or 0) / 1609.34, 1), load=e.icu_training_load,
+                            description=e.description or "", done=e.id in matched or bool(e.paired_activity_id))
+               for e in client.events(first, last) if e.category not in ("TARGET", "PLAN") and not e.for_week]
+    return CalendarView(planned=planned, done=sorted(done, key=lambda a: (a.day, a.at)))
+
+
+def view(app):
+    """The whole screen."""
+    sessions, notes = app.current()
+    now = next((x for x in reversed(app.wellness) if x.id < app.today), Wellness(id=app.today))   # today's row counts planned load
+    stage, s, plan = app.season.stage(app.today), app.state.settings, app.cfg.plan
+    events = {e.id: e for e in app.events}
+    done = [recorded(a) for a in app.activities]
+    finished = {events[a.event].external_id: (a, events[a.event]) for a in done if a.event in events}
+
+    def card(s):
+        w = s.workout
+        a, e = finished.get(s.key, (None, None))
+        return Card(done=a, key=s.key, day=s.day, slot=s.slot, name=e and e.name or w.name, sport=w.sport, kind=w.kind, minutes=w.minutes,
+                    miles=round(w.km / 1.609, 1), load=w.load, hard=w.hard, indoor=w.indoor, chosen=s.chosen or s.key in app.state.moves,
+                    logged=s.logged, description=e and e.description or w.description,
+                    test=None if a or s.day < app.today else "added" if s.key in app.state.tests and w.tested else "can" if lib.can_test(w) else None)
+
+    conditions = []
+    for n in range(7):
+        day = app.today + timedelta(n)
+        hours = [h for t, h in app.weather.get(day, {}).items() if 8 <= t <= 17]
+        if hours:
+            run, ride = (weather.decide(k, 60, day, app.weather, app.cfg, app.now) for k in ("Run", "Ride"))
+            conditions.append(DayWeather(day=day, low=round(min(h.temp for h in hours)), high=round(max(h.temp for h in hours)),
+                                         rain=max(h.prob for h in hours), run=run[1], ride=ride[1]))
+    cards = [card(s) for s in app.window(sessions)]
+    shown = {c.done.id for c in cards if c.done}
+    return View(
+        today=app.today, until=app.until, approved=app.state.approved, place=app.place.name,
+        fitness=now.ctl, fatigue=now.atl, form=now.ctl - now.atl if now.ctl is not None and now.atl is not None else None,
+        vo2max=next((x.vo2max for x in reversed(app.wellness) if x.vo2max), None),
+        actual=app.actual, weather=conditions, sessions=cards, unplanned=[a for a in done if a.id not in shown], notes=notes,
+        stage=stage, stage_about=strength.STAGES[stage].purpose,
+        impromptu=app.state.impromptu, sick=app.state.sick, lift_log=app.state.lifts,
+        lifts={ex: LiftView(label=strength.label_of(ex), next=strength.line(ex, stage, app.book, app.today + timedelta(1))) for ex in EXERCISES},
+        options=[Option(id=k, about=about) for k, (about, _) in lib.POOL.items() if app.can_run or k not in RUNS],
+        source=app.season.source, races=planner.explain(app.season, app.today), can_run=app.can_run, signed_up=s.signed_up,
+        settings=SettingsView(days=app.cfg.days, gym=app.cfg.gym, start_hours=plan.start_weekly_hours, max_hours=plan.max_weekly_hours,
+                              goal=s.goal, race_day=s.race_day, run_hours=s.run_hours, ride_hours=s.ride_hours, avoid=app.cfg.avoid,
+                              injuries=s.injuries, lifts=app.book.known, city=app.state.location and app.state.location.name))
+
+
+def gym_form(app, day, session):
+    """What to fill in for a gym session: the prescription as of that day, plus anything already logged."""
+    day = parse_day(day, app.today)
+    stage, usual = app.season.stage(day), strength.SESSIONS[session].exercises
+    done = {x.exercise: x for x in app.state.lifts if x.date == day}
+    out = []
+    for ex in (*usual, *(x for x in done if x not in usual)):
+        text = strength.line(ex, stage, app.book, day)
+        plan = re.search(r": (\d+) sets? x (\d+)(?:-(\d+))? reps", text)
+        weight = re.search(r"(?: at|,) ([\d.]+) lb", text)
+        out.append(GymLine(exercise=ex, text=text, logged=done.get(ex), sets=int(plan[1]), reps=int(plan[3] or plan[2]),
+                           weight=float(weight[1]) if weight else 0.0 if "bodyweight" in text else None))
+    return out
+
+
+def weeks(app):
+    miles, hours = (lambda km: round(km / 1.609, 1)), (lambda minutes: round(minutes / 60, 1))
+    return [SeasonWeek(week=r.week.start, phase=r.week.phase, recovery=r.week.recovery, target=r.week.target, planned=r.run_load + r.ride_load,
+                       run_miles=miles(r.run_km), long_miles=miles(r.long_km), run_h=hours(r.run_min), ride_h=hours(r.ride_min),
+                       gym_h=hours(r.strength_min), mobility_h=hours(r.mobility_min), total_h=hours(r.total_min))
+            for r in planner.weekly_rows(app.season.targets, app.base())]

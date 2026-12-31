@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Run the CLI from anywhere: on the installed planner and its data if there is one, else on this folder.
+app=/opt/workout-planner
+if [ -x "$app/.venv/bin/python" ]; then
+    cd "$app" && exec sudo -u workout-planner env WP_DATA=/var/lib/workout-planner PYTHONDONTWRITEBYTECODE=1 \
+        .venv/bin/python -m workout_planner.cli "$@"
+fi
+cd "$(dirname "$(readlink -f "$0")")"
+python=python3
+[ -x .venv/bin/python ] && python=.venv/bin/python
+exec "$python" -m workout_planner.cli "$@"

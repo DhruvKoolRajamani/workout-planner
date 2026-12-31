@@ -1,0 +1,9 @@
+# Copy to config.local.toml, which git ignores, and keep only what you change. Anything in config.toml can be set here.
+[location]
+name = "Boston, MA"
+lat = 42.36
+lon = -71.06
+
+[web]
+domain = "your-name.duckdns.org"         # the HTTPS name on the home network
+public = "planner.example.com"           # the name on the internet, through the Cloudflare Tunnel in deploy/; needs WP_ATHLETES in .env

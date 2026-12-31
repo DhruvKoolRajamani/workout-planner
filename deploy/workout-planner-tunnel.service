@@ -1,0 +1,33 @@
+[Unit]
+Description=Cloudflare Tunnel for the workout planner
+Wants=network-online.target
+After=network-online.target workout-planner.service
+
+[Service]
+DynamicUser=yes
+LoadCredential=tunnel.json:/etc/cloudflared/workout-planner.json
+ExecStart=/usr/bin/cloudflared --no-autoupdate --config /etc/cloudflared/workout-planner.yml tunnel --credentials-file %d/tunnel.json run
+Restart=always
+RestartSec=5
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=-/mnt -/media -/srv -/run/docker.sock -/opt/workout-planner -/var/lib/workout-planner
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target
