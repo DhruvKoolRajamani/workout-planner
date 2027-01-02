@@ -1,0 +1,21 @@
+# The planner and its tunnel face the internet, so a break-in there must not reach the rest of the home network or this machine.
+# They may answer whoever connects to them, and connect to the internet over IPv4. Loaded by workout-planner-firewall.service.
+# Uses only what small kernels have too: no connection tracking, so a new TCP connection is told by its first packet.
+table inet workout_planner
+delete table inet workout_planner
+table inet workout_planner {
+    chain output {
+        type filter hook output priority 0; policy accept;
+        meta skuid { "workout-planner", "workout-planner-tunnel" } jump facing_internet          # packets of no account, such as IPv6 finding its neighbours, pass
+    }
+    chain facing_internet {
+        ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept                      # looking up names
+        meta skuid "workout-planner-tunnel" ip daddr 127.0.0.1 tcp dport 8443 accept            # the tunnel's only way in
+        meta nfproto ipv6 counter drop                                                          # home devices have public IPv6 addresses too
+        ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } jump home
+    }
+    chain home {
+        tcp flags & (syn | ack) == syn counter drop
+        meta l4proto != tcp counter drop
+    }
+}

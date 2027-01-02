@@ -10,12 +10,12 @@ from zoneinfo import ZoneInfo
 from pydantic import ValidationError
 
 from . import health, library as lib
-from . import planner, recovery, strength, sync, weather
+from . import planner, recovery, strength, sync, travel, weather
 from .adapt import LOAD_PER_HOUR, _monday, impromptu_load
 from .app import App
 from .config import athlete_config
 from .models import (Checked, Activity, Added, CalendarView, Card, Counts, DayWeather, Entry, ExtraSport, GymLine, Illness, LiftLog, LiftView, Option,
-                     Outcome, Pick, PlannedEvent, RestDay, SeasonWeek, SettingsView, View, Wellness)
+                     Outcome, Pick, PlannedEvent, RestDay, SeasonWeek, SettingsView, Trip, TripPlan, View, Wellness)
 
 D = date.fromisoformat
 DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
@@ -230,7 +230,8 @@ def _relocate(app, moves, force, message):
     before = set(planner.check(app.chosen()))
     for s, d in moves:
         recovery.release(app.state.rests, s.key)
-        if d == s.origin:
+        app.state.trips = travel.release(app.state.trips, s.key)
+        if d == s.origin and not any(travel.away(t, d) for t in app.state.trips):
             app.state.moves.pop(s.key, None)
         else:
             app.state.moves[s.key] = d
@@ -316,6 +317,7 @@ def _link(app, day, session):
         s = min(open_, key=lambda s: abs((s.day - day).days))
         app.state.linked[s.key] = s.day
         recovery.release(app.state.rests, s.key)
+        app.state.trips = travel.release(app.state.trips, s.key)
         app.state.moves[s.key] = day
         return f", as the {kind} session planned for {s.day:%A}"
     _add_session(app, day, Pick(pick=kind), auto=True)
@@ -461,6 +463,108 @@ def train_anyway(app, day):
     return finish(app, f"{day}: back to training as planned")
 
 
+# ---------- trips ----------
+
+LONGEST_TRIP = 28
+
+
+def _trip(app, form, replace=None, reset=False):
+    """Put a trip in the plan without saving it. replace: the first day of the trip it changes. reset: also re-plan what was moved by hand."""
+    old = next((t for t in app.state.trips if t.start == replace), None) if replace else None
+    if replace and not old:
+        raise Refused("That trip no longer exists.")
+    if form.end < form.start:
+        raise Refused("The last day must not be before the first.")
+    if form.end < app.today:
+        raise Refused("That trip is over. What you recorded already counts.")
+    if (form.end - form.start).days >= LONGEST_TRIP or form.start > app.today + timedelta(366):
+        raise Refused(f"A trip can last up to {LONGEST_TRIP} days and start within a year.")
+    if form.start < app.today - timedelta(7) and not old:
+        raise Refused("The first day can be at most a week ago.")
+    others = [t for t in app.state.trips if t is not old]
+    if any(t.start <= form.end and form.start <= t.end for t in others):
+        raise Refused("You already have a trip on these dates. Edit that one.")
+    begun = old and travel.first_day(old) < app.today
+    if begun and form.start != old.start:
+        raise Refused("This trip has begun, so its first day stays.")
+    first = app.today + timedelta(bool(app.trained))
+    passed = {k: d for k, d in old.moved.items() if d < first} if old else {}
+    dropped = []
+    if old:                                      # what made room on a day that is over stays out
+        dropped = [s.key for s in app.chosen(trips=others) if s.key in old.dropped and s.day < first]
+    trip = Trip(**form.model_dump(exclude={"zones"}), zones=form.zones if form.flight else 0, moved=passed, dropped=dropped,
+                since=old.since if begun else first if form.start < first else None)
+    app.state.trips = others
+    if reset:
+        weeks = {_monday(d) for d in travel.span(travel.first_day(trip), trip.end)}
+        for s in app.chosen():
+            if s.day >= first and _monday(s.day) in weeks and s.key not in app.state.linked and not s.logged:
+                app.state.moves.pop(s.key, None)
+    app.state.trips = sorted([*others, app.solve_trip(trip)], key=lambda t: t.start)
+    return app.state.trips
+
+
+def _replan_trips(app, fresh=False):
+    """Fit trips into weeks that were just published. fresh: start again, after the plan itself changed."""
+    for t in list(app.state.trips):
+        if t.end >= app.today:
+            new = app.solve_trip(t.model_copy(update={"moved": {}, "dropped": [], "light": [], "easy": [], "solved": []}) if fresh else t)
+            app.state.trips = [new if x.start == t.start else x for x in app.state.trips]
+
+
+def preview_trip(app, form, replace=None, reset=False):
+    """What save_trip would do. Changes nothing that is kept."""
+    look = lambda: {s.key: (s.day, lib.bare(s.workout.name), s) for s in app.window(app.chosen()) if s.day >= app.today and s.workout.sport != "Rest"}
+    short = lambda d: f"{d:%a} {d.day} {d:%b}"
+    before = look()
+    _trip(app, form, replace, reset)
+    after, trip = look(), next(t for t in app.state.trips if t.start == form.start)
+    weeks = {_monday(d) for d in travel.span(travel.first_day(trip), trip.end)}
+    races = [r for r in planner.read_races(app.events, app.today) if travel.away(trip, r.day) or r.day in travel.eased(trip)]
+    both = [(before[k], after[k]) for k in before if k in after]
+    return TripPlan(
+        moved=[f"{a[1]}: {short(a[0])} to {short(b[0])}" for a, b in both if a[0] != b[0]],
+        easier=[f"{short(b[0])}: {a[1]}" + (f" becomes {b[1]}" if a[1] != b[1] else ", lighter") for a, b in both
+                if a[2].workout.description != b[2].workout.description and not app.trip_notes.get(b[2].key, "Moved").startswith("Moved")],
+        left_out=[f"{a[1]}, {short(a[0])}" for k, a in before.items() if k not in after],
+        kept=[f"{b[1]}, {short(b[0])}" for b in after.values() if b[2].key in app.fixed and travel.away(trip, b[0])],
+        mine=[f"{b[1]}, {short(b[0])}" for k, b in after.items() if k in app.state.moves and k not in app.state.linked and _monday(b[0]) in weeks],
+        races=[f"{r.name}, {short(r.day)}" for r in races], later=trip.end > app.until)
+
+
+def save_trip(app, form, replace=None, reset=False):
+    _trip(app, form, replace, reset)
+    later = " Weeks that are not planned yet follow when you generate them." if form.end > app.until else ""
+    return finish(app, f"Trip saved: {form.start} to {form.end}.{later}")
+
+
+def cancel_trip(app, start):
+    """Put back what is still ahead. What was done earlier because of the trip stays where it was done."""
+    start = parse_day(start, app.today)
+    trip = next((t for t in app.state.trips if t.start == start), None)
+    if not trip:
+        raise Refused("That trip no longer exists.")
+    first = app.today + timedelta(bool(app.trained))
+    others = [t for t in app.state.trips if t is not trip]
+    passed = {k: d for k, d in trip.moved.items() if d < first}
+    if travel.first_day(trip) < app.today:       # the days already spent away remain a trip
+        app.state.trips = sorted([*others, trip.model_copy(update={"end": app.today - timedelta(1), "moved": passed, "flight": None, "zones": 0, "light": [], "easy": []})],
+                                 key=lambda t: t.start)
+    else:
+        app.state.trips = others
+        app.state.moves |= passed
+    return finish(app, "Trip cancelled. Sessions that are still ahead are back.")
+
+
+def adjusted(app):
+    """The athlete feels at home in the new time zone: no more easy days because of the phone's move."""
+    shifts = [s.model_copy(update={"days": max(0, min(s.days, (app.today - s.first).days))}) for s in app.state.shifts]
+    if shifts == app.state.shifts:
+        raise Refused("No days are being kept easy because of a journey.")
+    app.state.shifts = [s for s in shifts if s.days]
+    return finish(app, "Training is back as planned.")
+
+
 def _untune(app, key):
     for d, t in app.state.tuned.items():
         if t.key == key:
@@ -493,6 +597,8 @@ def check_plan(app):
         said = "Made easier. " + " ".join(f"{n}." for n in eased)
     elif app.rest_note:
         said = app.rest_note + "."
+    if shift := next((travel.about(x) for x in app.state.shifts if app.today < x.first + timedelta(x.days)), None):
+        said = f"{shift} {said}"
     if out.problems:
         said += " The calendar has a problem: " + "; ".join(out.problems)
     note_check(app.state, app.cfg, said)
@@ -549,6 +655,7 @@ def settings(app, form):
     app.plan_season()
     if problems := [p for p in planner.check(app.base()) if p not in before and p[:10] >= str(app.today)]:
         raise Refused("Not saved. These days do not fit together: " + "; ".join(sorted({p.split(": ", 1)[-1] for p in problems})))
+    _replan_trips(app, fresh=True)
     return location(app, city, "Settings saved") if city else finish(app, "Settings saved")
 
 
@@ -587,6 +694,7 @@ def next_week(app):
     else:
         app.until = target
         app.state.until = target
+        _replan_trips(app)
         app.save()
         lines.append(f"Generated through Sunday {target}")
     return push(app, app.state.approved, "\n".join(lines))
@@ -611,6 +719,7 @@ def start_over(app):
         app.save()
     # Forget workouts deleted by hand too, so they come back.
     app.state.pushed = {k: v for k, v in app.state.pushed.items() if k in kept}
+    _replan_trips(app, fresh=True)
     return finish(app, f"Deleted {len(gone)} planned workouts and generated this week again, through {app.until}")
 
 
@@ -680,6 +789,7 @@ def view(app):
                     miles=round(w.km / 1.609, 1), load=recovery.usual_gym(app.gym, w.kind[4:]) if w.kind.startswith("gym_") else w.load, hard=w.hard, indoor=w.indoor, chosen=s.chosen or s.key in app.state.moves,
                     logged=s.logged, description=e and e.description or w.description,
                     test=None if a or s.day < app.today else "added" if s.key in app.state.tests and w.tested else "can" if lib.can_test(w) else None,
+                    trip=app.trip_notes.get(s.key) if not a else None,
                     harder=t.why if not a and s.day >= app.today and (t := app.state.tuned.get(str(s.day))) and t.key == s.key and not t.off and w.description.find("Harder than planned") >= 0 else None)
 
     conditions = []
@@ -695,7 +805,10 @@ def view(app):
     night, slept = health.latest(app.state.health, app.today)
     return View(
         today=app.today, until=app.until, approved=app.state.approved, place=app.place.name, rests={D(k): r for k, r in app.state.rests.items() if not r.off},
-        feel=app.state.feel.get(str(app.today)), evening_day=(tonight := evening_day(app)), evening=app.state.evening.get(str(tonight)), feel_about=app.feel_about, signals=app.signals, checked=app.state.checked, dash=app.dashboard(sessions), health_day=night, health=slept, health_at=app.state.health_at, health_key=bool(app.state.health_key), health_problems=app.state.health_problems, forecast=app.forecast(sessions),
+        trips=app.state.trips, phone=app.state.phone,
+        eased=travel.shifted(app.state.shifts) | {d: why for t in app.state.trips for d, why in travel.eased(t).items()},
+        shift=next((travel.about(x) for x in app.state.shifts if app.today < x.first + timedelta(x.days)), None),
+        feel=app.state.feel.get(str(app.today)), evening_day=(tonight := evening_day(app)), evening=app.state.evening.get(str(tonight)), feel_about=app.feel_about, signals=app.signals, checked=app.state.checked, dash=app.dashboard(sessions), health_day=night, health=slept, health_at=app.state.health_at, syncs=app.state.syncs, health_key=bool(app.state.health_key), health_problems=app.state.health_problems, forecast=app.forecast(sessions),
         fitness=now.ctl, fatigue=now.atl, form=now.ctl - now.atl if now.ctl is not None and now.atl is not None else None,
         vo2max=next((x.vo2max for x in reversed(app.wellness) if x.vo2max), None),
         actual=app.actual, weather=conditions, sessions=cards, unplanned=[a for a in done if a.id not in shown], notes=notes,

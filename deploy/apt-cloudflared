@@ -1,0 +1,2 @@
+// Installs new versions of the program behind the public name by itself.
+Unattended-Upgrade::Origins-Pattern { "origin=cloudflared"; };

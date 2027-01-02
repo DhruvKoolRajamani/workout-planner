@@ -1,12 +1,14 @@
 [Unit]
 Description=Cloudflare Tunnel for the workout planner
 Wants=network-online.target
-After=network-online.target workout-planner.service
+After=network-online.target workout-planner.service workout-planner-firewall.service
+Requires=workout-planner-firewall.service
 
 [Service]
-DynamicUser=yes
+User=workout-planner-tunnel
+Group=workout-planner-tunnel
 LoadCredential=tunnel.json:/etc/cloudflared/workout-planner.json
-ExecStart=/usr/bin/cloudflared --no-autoupdate --config /etc/cloudflared/workout-planner.yml tunnel --credentials-file %d/tunnel.json run
+ExecStart=/usr/bin/cloudflared --no-autoupdate --edge-ip-version 4 --config /etc/cloudflared/workout-planner.yml tunnel --credentials-file %d/tunnel.json run
 Restart=always
 RestartSec=5
 ProtectSystem=strict

@@ -1,17 +1,20 @@
 """Builds the current schedule: plan -> safe growth -> your choices -> illness -> adaptation -> weather."""
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from . import library as lib
-from . import dashboard, health, planner, progress, recovery, state as st, weather
+from . import dashboard, health, planner, progress, recovery, state as st, travel, weather
 from .adapt import _monday, adapt, apply_sickness, cap_growth, spacing
 from .client import Intervals
 from .config import athlete_config, athlete_today, credentials, default_athlete
 from .models import FatigueTest, Session, SportSettings, Tuned
 from .strength import LiftBook, results
-from .sync import RESULTS
+from .sync import PREFIX, RESULTS, fingerprint
+
+
+D = date.fromisoformat
 
 
 def venue(w, indoor, why, speed):
@@ -65,6 +68,20 @@ def long_view(client, athlete, today, recent):
     return _long[athlete][1:]
 
 
+def adopt(state, events, today, until):
+    """Take over the days of sessions the athlete dragged elsewhere on the Intervals.icu calendar."""
+    for e in events:
+        key, made = e.external_id or "", state.pushed.get(e.external_id or "")
+        if not key.startswith(PREFIX) or not made or e.paired_activity_id or str(e.day) == made.stored.day or not today <= e.day <= until:
+            continue
+        recovery.release(state.rests, key)
+        state.trips = travel.release(state.trips, key)
+        state.linked.pop(key, None)
+        state.moves[key] = e.day
+        if fingerprint(e).model_copy(update={"day": made.stored.day}) == made.stored:      # nothing else was edited, so it stays ours to update
+            state.pushed[key] = made.model_copy(update={"stored": fingerprint(e)})
+
+
 class App:
     def __init__(self, athlete=None):
         self.athlete = athlete or default_athlete()
@@ -76,6 +93,7 @@ class App:
         self.start = plan.publish_from or self.today
         self.until = self.state.until or _monday(self.today) + timedelta(13)
         self.events = self.client.events(self.start - timedelta(7), max(self.start + timedelta(300), self.today + timedelta(120)))
+        adopt(self.state, self.events, self.today, self.until)
         self.wellness = health.fill(self.client.wellness(self.today - timedelta(125), self.today), self.state.health)
         recent = self.client.activities(min(self.start, self.today - timedelta(42)), self.today)
         first = min(self.start, _monday(self.today), self.today - timedelta(1))
@@ -169,6 +187,8 @@ class App:
             return f"No change: you are recovered, and today{"'s training is done" if self.trained else ' is over'}."
         if t := state.tuned.get(str(today)):
             return "No change: you want today as planned." if t.off else t.about
+        if today in travel.shifted(state.shifts) or any(travel.away(t, today) or today in travel.eased(t) for t in state.trips):
+            return "No change: you are recovered, and travel days stay easy."
         why, rest = f"recovery {self.ready}% and no signs of fatigue", state.rests.get(str(today))
         if rest and not rest.off:
             if rest.why == mine:
@@ -252,7 +272,7 @@ class App:
 
     def rest(self, day, reason, sessions=None):
         races = [r.day for r in planner.read_races(self.events, self.today)]
-        self.state.rests[str(day)] = recovery.clear(self.chosen() if sessions is None else sessions, day, reason, self.cfg.days.rest, self.until, races)
+        self.state.rests[str(day)] = recovery.clear(self.chosen() if sessions is None else sessions, day, reason, self.cfg.days.rest, self.until, races, self.state.trips)
 
     def save(self):
         st.save(self.athlete, self.state)
@@ -296,8 +316,8 @@ class App:
             w.indoor = c.indoor
         return w
 
-    def chosen(self, sessions=None):
-        """Plan plus your swaps, extra sessions, skips and moves."""
+    def chosen(self, sessions=None, trips=None):
+        """Plan plus your swaps, extra sessions, skips, moves and trips. trips: others than the saved ones."""
         sessions = self.base() if sessions is None else sessions
         extra = {}
         for a in self.state.added:
@@ -309,11 +329,27 @@ class App:
             if c := self.state.choices.get(s.key) or extra.get(s.key):
                 s.workout, s.chosen = self.build(c, s.day), True
         sessions = recovery.apply(sessions, self.state.rests)
+        self.fixed = {s.key for s in sessions if s.chosen or s.key in self.state.moves}
+        sessions, self.trip_notes = travel.apply(sessions, self.state.trips if trips is None else trips, self.fixed, self.speed, self.light_gym, self.state.shifts)
         fast = {s.day - timedelta(1) for s in sessions if s.workout.hard and s.workout.sport == "Run"}
         for s in sessions:                       # no heavy deadlift the day before a hard run
             if s.chosen and s.workout.kind == "gym_pull" and s.day in fast:
                 s.workout = lib.strength("pull", self.season.stage(s.day), self.book, s.day, light_legs=True)
         return sorted(sessions, key=lambda s: (s.day, s.slot))
+
+    def light_gym(self, s):
+        return lib.strength(s.workout.kind.removeprefix("gym_"), "recovery", self.book, s.day)
+
+    def solve_trip(self, trip):
+        """The trip with places for what it displaces."""
+        state, others = self.state, [t for t in self.state.trips if t.start != trip.start]
+        sessions = self.chosen(trips=others)
+        on = {e.external_id for e in self.events}
+        sessions = [s for s in sessions if s.day < self.today or s.key not in state.pushed or s.key in on]       # deleted on the calendar
+        closed = {D(d) for d, r in state.rests.items() if not r.off}.union(*(travel.span(travel.first_day(t), t.end) for t in others))
+        finished = {e.external_id for e in self.events if e.paired_activity_id}
+        return travel.solve(trip, sessions, self.fixed | finished, self.today + timedelta(bool(self.trained)), self.until, self.cfg.days.rest, closed,
+                            {*travel.shifted(state.shifts), *(d for t in others for d in travel.eased(t))}, [r.day for r in planner.read_races(self.events, self.today)])
 
     def current(self):
         base = self.base()
@@ -335,9 +371,8 @@ class App:
                 finished.append((s, s.workout))
         notes = [*self.growth_notes, *([self.rest_note] if self.rest_note else [])]
         notes += [f"{d}: full rest day: {r.why}. {r.about}".strip() for d, r in self.state.rests.items() if not r.off and d >= str(self.today)]
-        light = lambda s: lib.strength(s.workout.kind.removeprefix("gym_"), "recovery", self.book, s.day)
         planned = {s.key: s.workout for s in sessions}
-        notes += apply_sickness(sessions, self.state.sick, self.today, self.speed, light)
+        notes += apply_sickness(sessions, self.state.sick, self.today, self.speed, self.light_gym)
         ill = {s.key for s in sessions if s.workout is not planned[s.key]}
         notes += spacing(sessions, self.today, self.actual, self.speed)   # after illness: a cancelled run needs no room
         sessions, more = adapt(sessions, dict(baseline), self.today, actual, self.state.impromptu,

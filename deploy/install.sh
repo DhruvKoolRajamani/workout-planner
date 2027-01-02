@@ -39,8 +39,20 @@ if ! sudo test -e "$data/athletes.parquet" && [ -e data/athletes.parquet ]; then
     echo "The planner's data moved to $data on $(date +%F). This copy is no longer used." > data/MOVED.txt
 fi
 
-sudo install -o root -g root -m 644 deploy/workout-planner.service /etc/systemd/system/
+sudo install -o root -g root -m 644 deploy/workout-planner.service deploy/workout-planner-firewall.service /etc/systemd/system/
+# What faces the internet runs under accounts of its own, which may not connect to the home network.
+if ! grep -q '^workout-planner-tunnel:' /etc/passwd; then
+    sudo systemctl stop workout-planner-tunnel 2>/dev/null || true
+    sudo useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin workout-planner-tunnel
+fi
+sudo install -o root -g root -m 644 deploy/workout-planner.nft /etc/workout-planner.nft
+if [ -e /etc/cloudflared/workout-planner.yml ]; then
+    sudo install -o root -g root -m 644 deploy/workout-planner-tunnel.service deploy/workout-planner-tunnel-update.{path,service} /etc/systemd/system/
+    sudo install -o root -g root -m 644 deploy/apt-cloudflared /etc/apt/apt.conf.d/53workout-planner-cloudflared
+fi
 sudo systemctl daemon-reload
+sudo systemctl enable -q workout-planner-firewall
+sudo systemctl restart workout-planner-firewall
 sudo systemctl enable -q workout-planner
 sudo systemctl restart workout-planner
 read -r port secure < <(.venv/bin/python -c "from workout_planner.config import load_config; w = load_config().web; print(w.port, w.https_port)")
@@ -51,4 +63,8 @@ if command -v ufw >/dev/null && [ -n "$lan" ]; then
 fi
 for _ in $(seq 30); do curl -fsS "localhost:$port/healthz" >/dev/null 2>&1 && break; sleep 1; done
 curl -fsS "localhost:$port/healthz" >/dev/null
+if [ -e /etc/cloudflared/workout-planner.yml ] && systemctl is-enabled -q workout-planner-tunnel; then
+    sudo systemctl enable -q --now workout-planner-tunnel-update.path
+    sudo systemctl restart workout-planner-tunnel
+fi
 echo "Running at http://$(hostname -I | awk '{print $1}'):$port"

@@ -1,18 +1,19 @@
 import re
+from copy import copy
 from datetime import date, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
 
 from workout_planner import library as lib
-from workout_planner import dashboard, health, planner, progress, recovery, shortcut, sync
+from workout_planner import dashboard, health, planner, progress, recovery, shortcut, sync, travel
 from workout_planner import strength, weather
 from workout_planner.adapt import adapt, apply_sickness, cap_growth, impromptu_load, spacing
 from workout_planner import actions
 from workout_planner.actions import parse_day, parse_sets
 from workout_planner.app import completed_load
 from workout_planner.config import athlete_config
-from workout_planner.models import CategoryLoad, Entry, FatigueTest, Event, ExtraSport, HealthDay, Hour, Illness, LiftLog, LoadSummary, Pushed, RawActivity, Settings, SignUp, State, Wellness
+from workout_planner.models import CategoryLoad, Entry, FatigueTest, Event, ExtraSport, HealthDay, Hour, Illness, LiftLog, LoadSummary, Phone, Pushed, RawActivity, Settings, SignUp, State, TripForm, Wellness
 
 SPEED, START = 2.9, date(2026, 12, 30)
 CFG = athlete_config(Settings())
@@ -878,7 +879,7 @@ def test_one_line_per_sample_reads_the_same():
 
 def test_the_shortcut_file_holds_together():
     import plistlib
-    made = plistlib.loads(shortcut.file("https://home.example:8443/apple-health", "https://plan.example/"))
+    made = plistlib.loads(shortcut.file("https://home.example:8443/apple-health"))
     acts = made["WFWorkflowActions"]
     name = lambda a: a["WFWorkflowActionIdentifier"].removeprefix("is.workflow.actions.")
     made_ids, loops = set(), 0
@@ -909,11 +910,11 @@ def test_the_shortcut_file_holds_together():
         for t in texts(p):
             assert {f"{{{i}, 1}}" for i, c in enumerate(t["string"]) if c == shortcut.SLOT} == set(t["attachmentsByRange"])
     asks = made["WFWorkflowImportQuestions"]
-    assert [name(acts[q["ActionIndex"]]) for q in asks] == ["gettext", "gettext"] and acts[asks[1]["ActionIndex"]]["WFWorkflowActionParameters"]["WFTextActionText"] == ""
+    assert [name(acts[q["ActionIndex"]]) for q in asks] == ["gettext"] and acts[asks[0]["ActionIndex"]]["WFWorkflowActionParameters"]["CustomOutputName"] == "Planner key"
     kinds = [k[0] for g in shortcut.GROUPS for k in g]
     assert set(kinds) <= {*health.KINDS, "sleep"} and len(set(kinds)) == len(kinds)
     sent = [name(a) for a in acts]
-    assert sent.count("downloadurl") == len(shortcut.GROUPS) and sent.index("openurl") < sent.index("filter.health.quantity")
+    assert sent.count("downloadurl") == len(shortcut.GROUPS) + 1 and "openurl" not in sent
 
 
 def test_daytime_hrv_goes_once_there_are_nights():
@@ -1252,3 +1253,282 @@ def test_status_dials():
     assert dials["Planned today"].word == "Big day" and dials["Fitness"].value == "39" and dials["VO2 max"].word == "First reading"
     empty = dashboard.build(START, [], {}, 0, 0, 0, {}, {}, [], [])
     assert [x.word for x in dashboard.dials(empty, START, 0, {})] == ["Rest day", "No target", "No data", "No data"]
+
+
+# ---------- travel ----------
+
+MON, SAT, SUN = date(2027, 1, 4), date(2027, 1, 9), date(2027, 1, 10)
+
+
+def trip_app(today=MON, **state):
+    app = real_app(today=today, **state)
+    app.season = season()
+    return app
+
+
+def planned(app, first=MON, last=date(2027, 1, 17)):
+    return {s.key: (s.day, s.workout.name) for s in app.chosen() if first <= s.day <= last}
+
+
+def weekly(app):
+    out = {}
+    for s in app.chosen():
+        out[s.day - timedelta(s.day.weekday())] = out.get(s.day - timedelta(s.day.weekday()), 0) + s.workout.load
+    return out
+
+
+def trip(start=SAT, end=SUN, **k):
+    return TripForm(start=start, end=end, **k)
+
+
+@pytest.fixture
+def quiet(monkeypatch):
+    monkeypatch.setattr(actions, "finish", lambda app, m: m)
+
+
+def test_a_weekend_away_moves_the_long_run_to_friday(quiet):
+    app, plain = trip_app(), trip_app()
+    actions.save_trip(app, trip())
+    after = app.chosen()
+    assert not [s for s in after if SAT <= s.day <= SUN]
+    assert [s.day for s in after if s.workout.kind == "long_run" and s.day >= MON][0] == date(2027, 1, 8)
+    assert set(planner.check(after)) <= set(planner.check(plain.chosen()))
+    assert all(load <= weekly(plain)[week] for week, load in weekly(app).items())
+
+
+def test_trips_of_any_shape_keep_the_week_sound(quiet):
+    plain = trip_app()
+    base = [s for s in plain.base() if s.day < date(2027, 2, 1)]             # built once, as this tries 192 trips
+    plain.base = lambda: [s.model_copy() for s in base]
+    problems, loads = set(planner.check(plain.chosen())), weekly(plain)
+    for first in range(1, 13):
+        for length in (1, 2, 4, 9):
+            for extra in ({}, {"run": True}, {"gym": True}, {"run": True, "gym": True, "flight": "long", "zones": 6}):
+                app, form = copy(plain), trip(MON + timedelta(first), MON + timedelta(first + length - 1), **extra)
+                app.state = State()
+                actions.save_trip(app, form)
+                after = app.chosen()
+                assert set(planner.check(after)) <= problems, (form, set(planner.check(after)) - problems)
+                assert all(load <= loads[week] for week, load in weekly(app).items()), form
+                inside = [s for s in after if form.start <= s.day <= form.end]
+                assert not [s for s in inside if s.workout.sport == "Ride"] and (form.run or form.gym or not inside)
+                assert all(s.workout.minutes <= 45 and not s.workout.hard for s in inside if s.workout.sport == "Run" and s.day in (form.start, form.end))
+                again = planned(app)
+                actions._replan_trips(app)
+                assert planned(app) == again                                 # a refresh does not reshuffle
+                actions.cancel_trip(app, str(form.start))
+                assert planned(app) == planned(plain), form
+
+
+def test_only_long_flights_and_time_zones_add_easy_days():
+    days = lambda **k: sorted(travel.eased(actions.Trip(start=SAT, end=date(2027, 1, 20), **k)))
+    home = date(2027, 1, 20)
+    assert days() == days(flight="short") == days(flight="short", zones=2) == []
+    assert days(flight="long") == [SUN, home + timedelta(1)]
+    assert days(flight="long", zones=6) == [SAT + timedelta(n) for n in range(1, 5)] + [home + timedelta(n) for n in range(1, 4)]
+    short = travel.eased(actions.Trip(start=SAT, end=SUN, flight="long", zones=-8))
+    assert sorted(short) == [SUN, SUN + timedelta(1)]                       # one night away is one day to get back
+
+
+def test_nothing_hard_follows_a_long_flight(quiet):
+    app = trip_app()
+    actions.save_trip(app, trip(date(2027, 1, 10), date(2027, 1, 11), flight="long"))
+    assert not [s for s in app.chosen() if s.day == date(2027, 1, 12) and s.workout.hard]
+    assert "travel days stay easy" in real_app(trips=app.state.trips, today=date(2027, 1, 12)).step_up(actions.MINE)
+
+
+def test_what_you_moved_by_hand_stays_unless_you_say_otherwise(quiet):
+    long = next(s.key for s in trip_app().chosen() if s.day == SAT and s.workout.kind == "long_run")
+    app = trip_app(moves={long: SUN})
+    look = actions.preview_trip(app, trip())
+    assert look.kept and look.mine and planned(app)[long][0] == SUN
+    app = trip_app(moves={long: SUN})
+    actions.save_trip(app, trip(), reset=True)
+    assert planned(app)[long][0] == date(2027, 1, 8) and not app.state.moves
+
+
+def test_a_trip_can_be_changed_and_is_checked(quiet):
+    app, direct = trip_app(), trip_app()
+    actions.save_trip(app, trip())
+    actions.save_trip(app, trip(date(2027, 1, 7), SAT, run=True), replace=SAT)
+    actions.save_trip(direct, trip(date(2027, 1, 7), SAT, run=True))
+    assert planned(app) == planned(direct) and len(app.state.trips) == 1
+    for form, said in ((trip(SUN, SAT), "before"), (trip(SAT, SUN), "already"), (trip(date(2027, 2, 1), date(2027, 3, 15)), "28 days"),
+                       (trip(date(2027, 1, 1), date(2027, 1, 2)), "over")):
+        with pytest.raises(actions.Refused, match=said):
+            actions.save_trip(app, form)
+
+
+def test_a_trip_beyond_the_plan_waits_for_its_week(quiet):
+    app = trip_app()
+    app.until = SUN
+    actions.save_trip(app, trip(date(2027, 1, 16), date(2027, 1, 17)))
+    assert not app.state.trips[0].solved
+    app.until = date(2027, 1, 17)
+    actions._replan_trips(app)
+    assert app.state.trips[0].moved and not [s for s in app.chosen() if date(2027, 1, 16) <= s.day <= date(2027, 1, 17)]
+
+
+def test_a_day_changed_on_the_calendar_is_taken_over():
+    from workout_planner.app import adopt
+    s = next(x for x in make() if x.day == SAT)
+    made, event = pushed([s]), stored([s])[0]
+    dragged = event.model_copy(update={"start_date_local": "2027-01-08T00:00:00"})
+    state = State(pushed=made)
+    adopt(state, [event], MON, SUN)
+    assert not state.moves
+    adopt(state, [dragged], MON, SUN)
+    assert state.moves == {s.key: date(2027, 1, 8)} and state.pushed[s.key].stored.day == "2027-01-08"
+
+
+def seen(day, hours, lat=None, lon=None):
+    return Phone(day=day, offset=round(hours * 60), lat=lat, lon=lon, placed=day if lat is not None else None)
+
+
+def test_the_phone_tells_jet_lag():
+    home, abroad = seen(MON, -5), seen(date(2027, 1, 6), 1)
+    one = travel.arrive(home, abroad, [])
+    assert [(s.first, s.days, s.zones) for s in one] == [(date(2027, 1, 6), 4, 6)] and "6 time zones east" in travel.about(one[0])
+    assert travel.arrive(home, seen(MON, -4), []) == [] == travel.arrive(home, seen(SAT, -7), [])            # summer time, two zones
+    assert travel.arrive(home, seen(MON, 1), [])[0].first == date(2027, 1, 5)                               # both places on one day
+    assert travel.arrive(abroad, seen(date(2027, 1, 7), 1), one) == one
+    stop = travel.arrive(seen(date(2027, 1, 6), 3), seen(date(2027, 1, 6), 5.5), travel.arrive(home, seen(date(2027, 1, 6), 3), []))
+    assert len(stop) == 2 - (stop[0].zones == 10.5) and stop[-1].zones == 10.5                               # a stop on the way is one journey
+    back = travel.arrive(abroad, seen(date(2027, 1, 8), -5), one)
+    assert [(s.first, s.days) for s in back] == [(date(2027, 1, 6), 2), (date(2027, 1, 8), 2)]                # two days there, two to get back
+    assert travel.zones(-10 * 60, 13 * 60) == -1                                                            # across the date line
+
+
+def test_a_long_journey_within_a_zone_is_one_easy_day():
+    here = seen(MON, 1, 52.5, 13.4)
+    assert [(s.days, s.zones) for s in travel.arrive(here, seen(date(2027, 1, 5), 1, -4.3, 15.3), [])] == [(1, 0)]
+    assert travel.arrive(here, seen(date(2027, 1, 5), 1, 48.9, 2.4), []) == []
+
+
+def test_location_in_what_the_phone_sends(tmp_path, monkeypatch):
+    from workout_planner import state
+    monkeypatch.setattr(state, "ATHLETES", tmp_path / "a.parquet")
+    monkeypatch.setattr(state, "DATA", tmp_path)
+    send = lambda text: health.receive("i1", text)
+    assert send("hrv\n2027-01-04T07:00:00-05:00 | 50")[1] and state.load("i1").phone.offset == -300
+    said, ok = send("location\n2027-01-04T08:00:00+01:00 | 48.8566 | 2,3522")
+    s = state.load("i1")
+    assert ok and "location" in said and (s.phone.lat, s.phone.lon, s.phone.offset) == (48.9, 2.4, 60) and s.shifts[0].zones == 6
+    send("hrv\n2027-01-04T09:00:00+01:00 | 50")
+    assert state.load("i1").phone.lat == 48.9 and len(state.load("i1").shifts) == 1
+    said, ok = send("location\nParis")
+    assert not ok and "location" in state.load("i1").health_problems
+    health.forget("i1")
+    assert state.load("i1").phone is None and not state.load("i1").shifts
+
+
+def test_jet_lag_eases_training_until_you_say_you_are_fine(quiet):
+    tue = date(2027, 1, 12)
+    plain = {s.day for s in real_app(today=tue).chosen() if s.workout.hard}
+    app = real_app(today=tue, shifts=[{"first": tue, "days": 4, "zones": 6, "home": -300}])
+    assert tue in plain and not [s for s in app.chosen() if s.workout.hard and tue <= s.day < tue + timedelta(4)]
+    actions.adjusted(app)
+    assert {s.day for s in app.chosen() if s.workout.hard} == plain
+    with pytest.raises(actions.Refused):
+        actions.adjusted(app)
+
+
+def test_the_phone_sends_to_the_name_it_can_always_reach():
+    from workout_planner.config import load_config
+    web = lambda **k: load_config().web.model_copy(update={"domain": "", "public": "", "https_port": 8443} | k)
+    assert health.address(web(domain="home.example", public="plan.example"), "http://x/") == "https://plan.example/apple-health"
+    assert health.address(web(domain="home.example"), "http://x/") == "https://home.example:8443/apple-health"
+    assert health.address(web(), "http://x:8090/") == "http://x:8090/apple-health"
+
+
+def test_wrong_phone_keys_lock_out_only_their_own_sender(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+    from workout_planner import service
+    from workout_planner.models import Env
+    monkeypatch.setattr(health, "whose", lambda h: "i1" if h == "Bearer good" else None)
+    monkeypatch.setattr(health, "receive", lambda a, t, sender: ("saved", True))
+    monkeypatch.setattr(service, "check_soon", lambda a: None)
+    app = FastAPI()
+    service.add_health(app)
+    app.add_middleware(service.Gate, env=Env(), attempts=service.Attempts())
+    web = TestClient(ProxyHeadersMiddleware(app, "127.0.0.1"), client=("127.0.0.1", 1))      # as through the tunnel
+    send = lambda key, sender: web.post("/apple-health", json={"data": "x"}, headers={"Authorization": f"Bearer {key}", "X-Forwarded-For": sender}).status_code
+    assert [send("bad", f"9.9.9.{i}, 1.1.1.1") for i in range(10)] == [401] * 10                 # an invented first address does not help
+    assert send("good", "1.1.1.1") == 429 and send("good", "2.2.2.2") == 200
+
+
+def test_lockout_counts_networks_and_stays_small():
+    from workout_planner.service import Attempts
+    a = Attempts(senders=100)
+    for i in range(10):
+        a.failed(f"2001:db8:0:1::{i:x}")
+    assert a.blocked("2001:db8:0:1:ffff::1") and not a.blocked("2001:db8:0:2::1")
+    for i in range(10):
+        a.failed("::ffff:1.2.3.4")
+    assert a.blocked("1.2.3.4") and not a.blocked("1.2.3.5")
+    for i in range(1000):
+        a.failed(f"10.0.{i // 250}.{i % 250}")
+    assert len(a.wrong) == 100
+    a.failed("not an address\nfake log line")
+
+
+def test_impossible_dates_are_refused_in_words():
+    tz = ZoneInfo("America/New_York")
+    for bad in ("2027-13-01T00:00:00Z", "0001-01-01T00:00:00+14:00", "9999-12-31T23:00:00Z", "2027-01-01T00:00:00+23:59", "2027-02-30T00:00:00-05:00"):
+        text, seen, *_ = health.whereabouts(f"hrv\n{bad}\n50", tz)
+        assert seen is None and (bad.endswith("+23:59") or "hrv" in health.read(text, tz)[2])
+
+
+INJECTIONS = ("'; DROP TABLE athletes; --", "' OR '1'='1", "<script>alert(1)</script>", "<img src=x onerror=alert(1)>", "$(touch /tmp/owned)", "`id`", "{{7*7}}", "${7*7}",
+              "../../etc/passwd", "%2e%2e%2f", "\x00", "a\r\nSet-Cookie: x=1", "=cmd|' /C calc'!A0", "javascript:alert(1)")
+
+
+def test_injected_text_is_only_ever_text(monkeypatch, tmp_path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from workout_planner import service, state
+    from workout_planner.models import Env, Login
+    monkeypatch.setattr(state, "DATA", tmp_path)
+    monkeypatch.setattr(state, "ATHLETES", tmp_path / "athletes.parquet")
+    monkeypatch.setattr(health, "login", lambda a: Login(api_key="x") if a == "i1" else Login())
+    monkeypatch.setattr(service, "check_soon", lambda a: None)
+    key = health.new_key("i1")
+    app = FastAPI()
+    service.add_health(app)
+    app.add_middleware(service.Gate, env=Env(), attempts=service.Attempts(most=10_000))
+    web = TestClient(app)
+    for bad in INJECTIONS:
+        assert state.load(bad).health_key is None                                       # as an athlete in the query
+        assert health.whose(f"Bearer {bad}.x") is None and health.whose(f"Bearer i1.{bad}") is None
+        r = web.post("/apple-health", content=f"hrv\n{date.today()}T01:00:00Z\n{bad}\nsteps\n{bad}\n5\n{bad}\n".encode(), headers={"Authorization": f"Bearer {key}"})
+        assert r.status_code == 422 and r.headers["content-type"].startswith("text/plain") and "set-cookie" not in r.headers
+        page = service.screen(service.LOGIN, bad).body.decode()
+        assert "<script>alert" not in page and "<img src=x" not in page
+    assert state.athletes() == ["i1"] and not state.load("i1").health and {p.suffix for p in tmp_path.iterdir()} <= {".parquet", ".lock"}
+
+
+def test_a_stolen_key_cannot_rewrite_the_past_and_shows(monkeypatch):
+    today = date(2027, 1, 5)
+    old = {str(today - timedelta(60)): HealthDay(hrv=50), str(today - timedelta(3)): HealthDay(hrv=50)}
+    out = health.merge(old, {today - timedelta(70): {"hrv": 1}, today - timedelta(60): {"hrv": 9, "steps": 7}, today - timedelta(3): {"hrv": 9}}, today)
+    assert out[str(today - timedelta(60))].hrv == 50 and out[str(today - timedelta(60))].steps == 7 and out[str(today - timedelta(3))].hrv == 9
+    kept = {"i1": State()}
+    monkeypatch.setattr(health.state, "load", lambda a: kept[a])
+    monkeypatch.setattr(health.state, "save", lambda a, s: kept.update({a: s}))
+    for sender in ("1.1.1.1", "1.1.1.1", "2.2.2.2"):
+        health.receive("i1", "nonsense", sender)
+    assert [(x.sender, x.times, x.saved) for x in kept["i1"].syncs] == [("1.1.1.1", 2, False), ("2.2.2.2", 1, False)]
+    health.receive("i1", f"hrv\n{date.today()}T00:01:00\n50", "1.1.1.1")
+    assert kept["i1"].syncs[-1].sender == "1.1.1.1" and kept["i1"].syncs[-1].saved
+
+
+def test_known_problems_in_packages_are_told(monkeypatch):
+    from types import SimpleNamespace as N
+    from workout_planner import advisories
+    reply = lambda bad: lambda url, json, timeout: N(raise_for_status=lambda: None, json=lambda: {"results": [{"vulns": [1]} if i == 0 and bad else {} for i in range(len(json["queries"]))]})
+    monkeypatch.setattr(advisories.requests, "post", reply(True))
+    assert len(advisories.check()) == 1 and advisories.summary()[1]
+    monkeypatch.setattr(advisories.requests, "post", reply(False))
+    assert advisories.check() == [] and not advisories.summary()[1]

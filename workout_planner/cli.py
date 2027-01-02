@@ -7,6 +7,7 @@ from . import library as lib
 from . import planner, recovery, strength
 from .app import App
 from .config import default_athlete
+from .models import TripForm
 from .state import locked
 
 
@@ -103,6 +104,16 @@ def cmd_gym(app, a):
         return report(do.gym(App(app.athlete), day, entries, which))
 
 
+def cmd_trip(app, a):
+    form = do.checked(TripForm, start=do.parse_day(a.start, app.today), end=do.parse_day(a.end, app.today), run=a.run, gym=a.gym, flight=a.flight, zones=a.zones)
+    replace = next((t.start for t in app.state.trips if t.start == form.start), None)
+    if not a.show:
+        return report(do.save_trip(app, form, replace, a.reset))
+    for name, lines in do.preview_trip(app, form, replace, a.reset):
+        if lines and name != "later":
+            print(f"{name.replace('_', ' ').capitalize()}:", *lines, sep="\n  ")
+
+
 def cmd_lifts(app, a):
     v = do.view(app)
     print(f"Current block: {v.stage}. {v.stage_about}")
@@ -158,6 +169,13 @@ def main(argv=None):
     command("switch", acts(lambda app, a: do.switch(app, a.date, a.to, a.force)), "exchange two whole days", day, to, flag("--force"))
     command("move", acts(lambda app, a: do.move(app, a.date, a.to, a.slot, a.force)), "move one session", day, to, slot, flag("--force"))
     command("skip", acts(lambda app, a: do.skip(app, a.date, a.slot)), "drop a session", day, slot)
+    command("trip", cmd_trip, "days away: what matters most moves, the rest is left out", (("start",), {"help": "first day away"}), (("end",), {"help": "last day away"}),
+            flag("--run", "you can run there"), flag("--gym", "you can use a gym there"),
+            (("--flight",), {"choices": ("short", "long"), "help": "long: 3 hours or more"}),
+            (("--zones",), {"type": int, "default": 0, "help": "hours the clock there is ahead; negative is behind"}),
+            flag("--reset", "re-plan what you moved by hand that week too"), flag("--show", "only show what would change"))
+    command("cancel-trip", acts(lambda app, a: do.cancel_trip(app, a.start)), "put back what a trip moved", (("start",), {"help": "its first day"}))
+    command("adjusted", acts(lambda app, a: do.adjusted(app)), "no more easy days after the phone changed time zones")
     command("feel", acts(lambda app, a: do.feel(app, a.how, a.evening)), "how you feel today; decides whether you need a full rest day",
             (("how",), {"choices": list(recovery.FEEL)}), flag("--evening", "at the end of the day, compared with this morning"))
     command("rest-day", acts(lambda app, a: do.rest_day(app, a.date)), "clear a whole day", day)

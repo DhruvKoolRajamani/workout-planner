@@ -1,14 +1,14 @@
 """The web page. It shows actions.view() and calls the same actions as the CLI and the API."""
-from datetime import timedelta
+from datetime import date, timedelta
 from urllib.parse import quote
 
 from fastapi import Request
 from nicegui import app, run, ui
 
 from . import actions as do
-from . import health, service, shortcut, today, weather
+from . import advisories, health, service, shortcut, today, weather
 from .config import load_config
-from .models import Draft, DraftSet, SignUp
+from .models import Draft, DraftSet, SignUp, TripForm
 
 ICON = {"Run": "directions_run", "Ride": "directions_bike", "WeightTraining": "fitness_center", "Workout": "self_improvement"}
 SESSION = {"push": "Push + core", "pull": "Pull + deadlift", "legs": "Runner's legs"}
@@ -28,11 +28,24 @@ MORE_HEALTH = (("respiration", "Respiratory Rate", RECENT), ("oxygen", "Blood Ox
                ("steps", "Steps", RECENT + "; Group By Day"), ("active_energy", "Active Energy or Active Calories", RECENT + "; Group By Day"),
                ("exercise", "Exercise Minutes or Exercise Time", RECENT + "; Group By Day"), ("daylight", "Time in Daylight", RECENT + "; Group By Day"),
                ("walking_hr", "Walking Heart Rate Average", RECENT), ("vo2max", "Cardio Fitness or VO2 Max", LAST), ("weight", "Weight", LAST))
+LOCATION = """
+Your phone's clock already shows a change of time zone. With its location the planner also notices a long journey within one zone. Add this at the very end of your **{name}** Shortcut:
+
+1. **Get Current Location**.
+2. **Text**, with the word `location` on the first line, and on the second line three variables with `|` between them:
+   **Current Date** (date format **ISO 8601** with **Include Time** on), then **Current Location** set to **Latitude**, then **Current Location** set to **Longitude**.
+3. Hold the last **Get Contents of URL** in your Shortcut, choose **Duplicate**, drag the copy to the end, and set its `data` field to the new Text.
+
+Run it once and choose **Always Allow** or **While Using** when iOS asks for your location. The planner rounds the position to about 10 km and keeps only the latest one.
+
+After 3 or more time zones, nothing hard is planned for a day per zone going east and half a day per zone going west, at most 4 days. After 2000 km within a zone it is one day.
+**Train as planned** on the Plan page ends it early. Every **Get Contents of URL** in the Shortcut has to send to `{url}`; an address that works only at home reports a journey when you are back.
+"""
 ONE_SOURCE = ("**Count each step once.** Shortcuts adds up what your watch and your iPhone recorded. In Find Health Samples for steps, active energy and exercise, "
               "press **Add Filter** and set **Source** to your Apple Watch. Keep the filters on **All** and **Group By Day** as it is. "
               "Then compare one day with the Health app.")
 READY = """
-The file below is the finished Shortcut. Apple only accepts it after a Mac has signed it, once. Put on the home screen, it opens the planner and sends your Health data each time.
+The file below is the finished Shortcut. Apple only accepts it after a Mac has signed it, once. It sends your Health data and opens nothing.
 
 **1. On the Mac,** press **Download the Shortcut**, then run this in Terminal:
 
@@ -42,15 +55,17 @@ shortcuts sign --mode anyone --input ~/Downloads/planner-health-unsigned.shortcu
 
 **2. Send it to the iPhone.** AirDrop *{name}* from the Desktop and open it in Shortcuts.
 
-**3. Answer two questions while adding it:** the planner page to open, and your key. Press **Create key** here on the phone first and copy it.
+**3. Paste your key when it asks.** Press **Create key** here on the phone first and copy it.
 
-**4. Prepare the iPhone.** In Settings, Apps, Shortcuts, Advanced, turn on **Allow Sharing Large Amounts of Data** (Settings, Shortcuts on older versions).
+**4. Check the types before the first run.** Open the Shortcut and look at the **Type** in each Find Health Samples. Weight and Cardio Fitness must not say **Steps**. Where one does, tap it and pick the right type, or your step count is saved in its place.
 
-**5. Run it once** on your home Wi-Fi with the phone unlocked. Allow each kind of Health data, and choose **Always Allow** for the planner's address.
+**5. Prepare the iPhone.** In Settings, Apps, Shortcuts, Advanced, turn on **Allow Sharing Large Amounts of Data** (Settings, Shortcuts on older versions).
 
-**6.** {one_source}
+**6. Run it once** with the phone unlocked. Allow each kind of Health data, and choose **Always Allow** for the planner's address.
 
-**7. Make it your planner icon.** In the Shortcut's menu choose **Add to Home Screen**, name it Workout Planner, and remove the old icon. The planner then opens in your browser, where you sign in once.
+**7.** {one_source}
+
+**8. Let it run by itself.** Shortcuts, Automation, **+**, **App**: pick an app you open every morning, **Is Opened**, **Run Immediately**, then this Shortcut. **Sync Health** on the Today page runs it as well.
 
 The line above shows when data last arrived. If a kind says there are no samples although the Health app has some, open the Shortcut, tap the **Type** in its Find Health Samples and pick it from the list again: that sets the name your iOS version uses. Also check that Shortcuts may read it (Health, your picture, Apps, Shortcuts). Delete the part for a kind your Health app has no data for, as an empty one stops the rest.
 """
@@ -84,7 +99,7 @@ resting_hr
 - Headers: add `Authorization` with the value `Bearer ` (and a space), followed by your key
 - Request Body: **JSON**, with one **Text** field named `data` that holds the Text from step 3
 
-**5. See the answer.** Add **Show Notification** with *Contents of URL*. Run it once while on your home Wi-Fi. It says what was saved, or which line it could not read.
+**5. See the answer.** Add **Show Notification** with *Contents of URL*. Run it once. It says what was saved, or which line it could not read.
 
 **6. Let it run by itself.** Shortcuts, Automation, **+**, **App**: pick an app you open every morning, **Is Opened**, **Run Immediately**, then this Shortcut. A fixed time works badly, as iOS hides Health data while the phone is locked.
 
@@ -130,6 +145,10 @@ CSS = """
 
 def nice(d):
     return f"{d:%a} {d.day} {d:%b}"
+
+
+def dates(a, b):
+    return nice(a) if a == b else f"{a:%a} {a.day}{'' if a.month == b.month else f' {a:%b}'} to {nice(b)}"
 
 
 def did(a):
@@ -330,12 +349,24 @@ class Page:
         with ui.row().classes("w-full gap-2 mb-3"):
             tid(ui.button("Refresh week", icon="refresh", on_click=lambda: self.do(do.refresh)), "refresh")
             tid(ui.button("Next week", icon="date_range", on_click=lambda: self.do(do.next_week)).props("outline"), "next")
+            tid(ui.button("Travel", icon="luggage", on_click=lambda: self.travel()).props("outline"), "travel")
             tid(ui.button("Upload", icon="cloud_upload", on_click=lambda: self.do(do.upload)).props("outline"), "upload")
             tid(ui.button("Start over", icon="restart_alt", on_click=self.start_over).props("flat color=negative"), "start-over")
         if not v.approved:
             tid(ui.label("Nothing is on your Intervals.icu calendar yet. Look it over, then press Upload.").classes("mb-2 font-medium"), "not-uploaded")
         if any(not s.end for s in v.sick):
             ui.label("You are marked as ill. Mark yourself well on the Log tab when symptoms are gone.").classes("mb-2 text-negative")
+        for t in v.trips:
+            if t.end >= v.today:
+                with tid(ui.row().classes("w-full items-center gap-x-2 gap-y-0 mb-2"), f"trip-{t.start}"):
+                    ui.icon("luggage").classes("text-xl")
+                    ui.label(f"Away {dates(t.start, t.end)}")
+                    tid(ui.button("Edit", on_click=lambda t=t: self.travel(t)).props("flat dense"), f"trip-edit-{t.start}")
+                    tid(ui.button("Cancel trip", on_click=lambda t=t: self.cancel_trip(t)).props("flat dense"), f"trip-cancel-{t.start}")
+        if v.shift:
+            with tid(ui.row().classes("w-full items-center gap-x-2 gap-y-0 mb-2"), "shift"):
+                ui.label(v.shift).classes("words")
+                tid(ui.button("Train as planned", on_click=lambda: self.do(do.adjusted)).props("flat dense"), "adjusted")
         if v.health_key or v.health:
             with tid(ui.row().classes("w-full items-center gap-x-3 gap-y-1 mb-3"), "health"):
                 ui.label(slept(v)).classes("muted")
@@ -383,6 +414,19 @@ class Page:
                             tid(ui.button("Train anyway", on_click=lambda: self.do(do.train_anyway, day)).props("flat dense no-caps"), f"train-{day}")
                     ui.label(f"Why: {r.why}. {r.about}").classes("muted words")
                     self.draw_left_out(day, out)
+            elif (trip := next((t for t in v.trips if t.start <= day <= t.end), None)) and not sessions:
+                with tid(ui.column().classes("session gap-1 mt-2"), f"away-{day}"):
+                    with ui.row().classes("w-full items-center no-wrap gap-2"):
+                        ui.icon("luggage").classes("text-xl")
+                        ui.label("Travelling" if day in (trip.start, trip.end) else "Away").classes("grow")
+                    if day >= v.today and not extra:
+                        ui.label("No training planned. Anything you record will still count.").classes("muted")
+                    if day >= v.today:
+                        with ui.row().classes("gap-2"):
+                            if v.can_run:
+                                tid(ui.button("Add a run", on_click=lambda: self.choose(day)).props("flat dense"), f"away-run-{day}")
+                            tid(ui.button("Add gym", on_click=lambda: self.choose(day, "push")).props("flat dense"), f"away-gym-{day}")
+                    self.draw_left_out(day, out)
             elif out:                                # one card, however many sessions were skipped
                 full = not sessions and not extra and not v.actual.get(day)
                 with tid(ui.column().classes("session gap-1 mt-2"), f"left-out-{day}"):
@@ -426,6 +470,8 @@ class Page:
                     facts += ["logged"] if s.logged else []
                     if facts:
                         ui.label(("Planned: " if s.done else "") + ", ".join(facts)).classes("muted")
+                    if s.trip:
+                        ui.label(s.trip + ".").classes("muted")
                     if s.harder:
                         with ui.row().classes("items-center gap-1"):
                             ui.label(f"Made harder: {s.harder}").classes("muted")
@@ -437,11 +483,11 @@ class Page:
             with ui.expansion("Details").props("dense").classes("w-full"):
                 ui.label(s.description).classes("words")
 
-    def picker(self, day, submit, label, name):
+    def picker(self, day, submit, label, name, first="easy-run"):
         """Choose a workout and only the sizes that apply to it."""
         about = {o.id: o.about.split("; --")[0].split(", default")[0].replace("--miles", "by distance") for o in self.v.options}
         options = {k: f"{k.replace('-', ' ').capitalize().replace('Ftp', 'FTP')}: {t}" for k, t in about.items() if name == "swap" or k != "rest"}
-        pick = tid(ui.select(options, value="easy-run", label="Workout").classes("w-full"), name + "-choice")
+        pick = tid(ui.select(options, value=first, label="Workout").classes("w-full"), name + "-choice")
         with ui.row().classes("w-full items-center"):
             minutes = tid(ui.number("Minutes", min=10, max=300, precision=0).classes("w-24"), name + "-minutes")
             miles = tid(ui.number("Miles", min=1, max=20, step=0.5).classes("w-24"), name + "-miles")
@@ -470,10 +516,84 @@ class Page:
         d.open()
         return d
 
-    def choose(self, day):
+    async def cancel_trip(self, t):
+        if await self.ask(f"Cancel the trip of {dates(t.start, t.end)} and put the remaining sessions back?", "Cancel trip"):
+            await self.do(do.cancel_trip, str(t.start))
+
+    def travel(self, t=None):
+        """The trip form, then what it would change. Nothing is saved before Save trip."""
+        d = self.popup("Going away?")
+        old = t or TripForm(start=self.v.today + timedelta(1), end=self.v.today + timedelta(1))
+        with d.default_slot.children[0]:
+            form, result = ui.column().classes("w-full gap-3"), ui.column().classes("w-full gap-3")
+        with form:
+            ui.label("What matters most moves to other days and the rest is left out. Rides are left out too, as your bike stays home.").classes("muted")
+            with ui.row().classes("w-full gap-3"):
+                day = lambda label, value, name: tid(ui.input(label, value=str(value)).props("type=date stack-label").classes("grow"), name)
+                start, end = day("First day away", old.start, "trip-start"), day("Last day away", old.end, "trip-end")
+            start.on_value_change(lambda e: end.set_value(e.value) if e.value and (not end.value or end.value < e.value) else None)
+            can_run = tid(ui.checkbox("I can run there", value=old.run), "trip-run")
+            gym = tid(ui.checkbox("I can use a gym there", value=old.gym), "trip-gym")
+            flying = tid(ui.checkbox("I'm flying", value=bool(old.flight)), "trip-flying")
+            with ui.column().classes("w-full gap-2").bind_visibility_from(flying, "value"):
+                flight = tid(ui.select({"short": "Under 3 hours", "long": "3 hours or more"}, value=old.flight or "short", label="Longest flight").classes("w-full"), "trip-flight")
+                hours = {0: "Same as home"} | {n * s: f"{n} h {'ahead' if s > 0 else 'behind'}" for s in (1, -1) for n in range(1, 13)}
+                zones = tid(ui.select(hours, value=old.zones, label="Time there").classes("w-full"), "trip-zones")
+                ui.label("Long flights and time changes tire you, so the days after stay easy. How many is our cautious choice; "
+                         "research gives no exact figure.").classes("muted")
+            with ui.row().classes("w-full justify-end"):
+                tid(ui.button("See changes", on_click=lambda: see()), "trip-see")
+        result.set_visibility(False)
+
+        async def see(reset=False):
+            try:
+                wanted = do.checked(TripForm, start=date.fromisoformat(start.value or ""), end=date.fromisoformat(end.value or ""), run=can_run.value, gym=gym.value,
+                                    flight=flight.value if flying.value else None, zones=zones.value if flying.value else 0)
+            except do.Refused as e:
+                return ui.notify(str(e), type="warning")
+            except ValueError:
+                return ui.notify("Fill in both days.", type="warning")
+            args = (wanted, t.start if t else None, reset)
+            self.bar.set_visibility(True)
+            try:
+                plan = await run.io_bound(service.read, self.athlete, do.preview_trip, *args)
+            except Exception as e:
+                return ui.notify(str(e), type="warning", multi_line=True, timeout=7000)
+            finally:
+                self.bar.set_visibility(False)
+            if result.is_deleted:
+                return
+            result.clear()
+            with result, tid(ui.column().classes("w-full gap-2"), "trip-plan"):
+                ui.label(f"Your plan around {dates(wanted.start, wanted.end)}").classes("font-medium")
+                groups = (("Moved", plan.moved), ("Made easier", plan.easier), ("Left out", plan.left_out), ("Stays, as you chose it", plan.kept))
+                for name, lines in groups:
+                    if lines:
+                        ui.label(name).classes("font-medium text-sm")
+                        for x in lines:
+                            ui.label(x).classes("muted")
+                if plan.left_out:
+                    ui.label("Left-out training is not made up later.").classes("text-sm")
+                if plan.races:
+                    ui.label(f"Your race stays in the plan: {', '.join(plan.races)}.").classes("text-negative text-sm")
+                if plan.later:
+                    ui.label("Weeks that are not planned yet are adjusted when you generate them.").classes("text-sm")
+                elif not any(lines for _, lines in groups):
+                    ui.label("These days are already clear. Save the trip so they stay that way.").classes("text-sm")
+                if plan.mine and not reset:
+                    with ui.column().classes("gap-1"):
+                        ui.label(f"You moved {len(plan.mine)} session{'s' if len(plan.mine) != 1 else ''} yourself in these weeks. They stay where you put them.").classes("text-sm")
+                        tid(ui.button("Plan those again too", on_click=lambda: see(True)).props("flat dense"), "trip-reset")
+                with ui.row().classes("w-full justify-end"):
+                    tid(ui.button("Back", on_click=lambda: (result.set_visibility(False), form.set_visibility(True))).props("flat"), "trip-back")
+                    tid(ui.button("Save trip", on_click=lambda: self.do(do.save_trip, *args, dialog=d)), "trip-save")
+            form.set_visibility(False)
+            result.set_visibility(True)
+
+    def choose(self, day, first="easy-run"):
         d = self.popup(f"Add a session on {nice(day)}")
         with d.default_slot.children[0]:
-            self.picker(day, lambda *c: self.do(do.add, day, *c, dialog=d), "Add", "add")
+            self.picker(day, lambda *c: self.do(do.add, day, *c, dialog=d), "Add", "add", first if self.v.can_run or first != "easy-run" else "easy-ride")
 
     def change(self, s):
         v, day, slot = self.v, s.day, s.slot
@@ -961,6 +1081,9 @@ class Page:
         tid(ui.button("Save" if v.signed_up else "Create my plan", icon="save", on_click=save).classes("mt-3"), "set-go")
         if v.signed_up:
             self.draw_health()
+            said, bad = advisories.summary()
+            if said:
+                tid(ui.label(said).classes("mt-3 text-sm " + ("text-negative" if bad else "muted")), "software-check")
 
     def draw_health(self):
         v, web = self.v, load_config().web
@@ -972,7 +1095,7 @@ class Page:
                 return
             key = await run.io_bound(health.new_key, self.athlete)
             with self.host, ui.dialog().props("persistent") as d, ui.card():
-                ui.label("Put this key in your Shortcut. It is shown only now. It can add Health data and nothing else.").classes("words")
+                ui.label("Put this key in your Shortcut. It is shown only now. It can only send Health data, but that can change your plan, so do not share it or a copy of the Shortcut.").classes("words")
                 tid(ui.input("Key", value=key).props("readonly").classes("w-full"), "health-key")
                 with ui.row().classes("w-full justify-end"):
                     ui.button("Copy", icon="content_copy", on_click=lambda: ui.clipboard.write(key)).props("flat")
@@ -994,11 +1117,21 @@ class Page:
                 tid(ui.button("New key" if v.health_key else "Create key", icon="key", on_click=make).props("outline"), "health-new")
                 if v.health_key or v.health_at:
                     tid(ui.button("Remove", icon="delete", on_click=forget).props("flat color=negative"), "health-forget")
+            if v.syncs:
+                with tid(ui.expansion("Recent syncs", icon="history").classes("w-full"), "health-syncs"):
+                    ui.label("Each time your key was used, and from which network address. If one was not you, make a new key.").classes("muted")
+                    for x in reversed(v.syncs):
+                        ui.label(f"{x.at} from {x.sender}, {x.times} sent that day" + ("" if x.saved else ", nothing saved")).classes("text-sm")
             for kind, problem in v.health_problems.items():
                 ui.label(f"{kind}: {problem}").classes("text-negative text-sm")
             with tid(ui.expansion("Set it up with the finished Shortcut", icon="download").classes("w-full"), "health-ready"):
                 ui.markdown(READY.format(name=SHORTCUT, one_source=ONE_SOURCE))
                 tid(ui.link("Download the Shortcut", "/planner-health.shortcut"), "health-file")
+            with tid(ui.expansion("Notice travel and jet lag", icon="flight").classes("w-full"), "health-location"):
+                if v.phone:
+                    spot = f", near {v.phone.lat:g}, {v.phone.lon:g}" if v.phone.lat is not None else ", no location yet"
+                    ui.label(f"Your phone was last seen on {nice(v.phone.day)}, UTC{v.phone.offset / 60:+g}{spot}.")
+                ui.markdown(LOCATION.format(name=SHORTCUT, url=url))
             with tid(ui.expansion("Or build the Shortcut by hand", icon="phone_iphone").classes("w-full"), "health-guide"):
                 ui.markdown(GUIDE.format(name=SHORTCUT, recent=RECENT, url=url, first=rows(HEALTH), more=rows(MORE_HEALTH), one_source=ONE_SOURCE))
 

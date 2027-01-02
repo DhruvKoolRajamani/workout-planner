@@ -221,6 +221,43 @@ class Illness(Frozen):
     note: str = ""
 
 
+class TripForm(Frozen):
+    """Days away from home, without a bike."""
+    start: Date
+    end: Date
+    run: bool = False                           # runs planned there stay
+    gym: bool = False
+    flight: Literal["short", "long"] | None = None                     # long: 3 hours or more
+    zones: int = Field(0, ge=-12, le=12)        # hours the clock there is ahead of home; negative is behind
+
+
+class Trip(TripForm):
+    """A trip and what it did to the plan."""
+    since: Date | None = None                   # entered late: what was before this day is left alone
+    moved: Keyed[Date] = {}
+    dropped: list[str] = []                     # sessions on other days that made room
+    light: list[str] = []                       # gym sessions before a run that moved
+    easy: list[str] = []
+    solved: list[Date] = []                     # Mondays of the weeks that were rearranged
+
+
+class Phone(Frozen):
+    """Where the athlete's phone last was: its clock, and roughly (about 10 km) its position."""
+    day: Date
+    offset: int                                 # minutes ahead of UTC
+    lat: float | None = None
+    lon: float | None = None
+    placed: Date | None = None                  # the day of the position
+
+
+class Shift(Frozen):
+    """Easy days after the phone turned up far away."""
+    first: Date
+    days: int
+    zones: float                                # hours later than before; negative is west, 0 a long journey within the zone
+    home: int                                   # the clock the body was used to, minutes ahead of UTC
+
+
 class RestDay(Frozen):
     """A day cleared for recovery, and where its sessions went."""
     why: str
@@ -312,6 +349,13 @@ class HealthDay(Frozen, extra="ignore"):           # a stored file may still hav
     daylight: Num | None = None
 
 
+class Sync(Record):
+    at: str                                     # the latest one
+    sender: str                                 # the network address it came from
+    times: int = 1                              # that day; one run of the Shortcut sends several
+    saved: bool = False                         # any of them
+
+
 class State(Record):
     approved: bool = False
     until: Date | None = None
@@ -326,6 +370,7 @@ class State(Record):
     feel: Keyed[Feel] = {}                      # the morning check-in
     evening: Keyed[Feel] = {}                   # the one at the end of the day
     rests: Keyed[RestDay] = {}
+    trips: list[Trip] = []
     tuned: Keyed[Tuned] = {}                    # by day
     checked: Checked | None = None
     pushed: Keyed[Pushed] = {}
@@ -334,7 +379,10 @@ class State(Record):
     health: Keyed[HealthDay] = {}
     health_key: str | None = None               # digest of the key on the athlete's phone
     health_at: str | None = None                # when it last sent something
+    syncs: list[Sync] = []                      # the latest times the phone's key was used
     health_problems: Keyed[str] = {}            # {kind: what was wrong with it last time}
+    phone: Phone | None = None
+    shifts: list[Shift] = []
     tests: list[str] = []                       # sessions the athlete added a fatigue test to
 
 
@@ -688,6 +736,7 @@ class Card(Frozen):
     description: str
     test: Literal["can", "added"] | None        # the fatigue test: could be added, or was
     harder: str | None = None                   # why it was stepped up, while that can be undone
+    trip: str | None = None                     # what a trip did to it
 
 
 class DayWeather(Frozen):
@@ -876,6 +925,10 @@ class View(Frozen):
     unplanned: list[Activity]
     notes: list[str]
     rests: dict[Date, RestDay]
+    trips: list[Trip] = []
+    eased: dict[Date, str] = {}                 # days after a flight, and why nothing is hard
+    shift: str | None = None                    # what the phone's move means, while it lasts
+    phone: Phone | None = None
     forecast: dict[Date, int]                   # form going into the coming days, % of fitness, gym included
     feel: Feel | None
     evening_day: Date | None                    # the day an evening check-in is for, while it is time for one
@@ -887,6 +940,7 @@ class View(Frozen):
     health_day: Date | None
     health: HealthDay | None                    # the last night
     health_at: str | None
+    syncs: list[Sync]
     health_problems: dict[str, str]
     health_key: bool                            # may a phone send Apple Health data?
     stage: Stage
@@ -901,6 +955,17 @@ class View(Frozen):
     can_run: bool
     signed_up: bool
     settings: SettingsView
+
+
+class TripPlan(Frozen):
+    """What saving a trip would do."""
+    moved: list[str]
+    easier: list[str]
+    left_out: list[str]
+    kept: list[str]                             # the athlete's own choices during the trip
+    mine: list[str]                             # moved by hand in the same weeks, so left alone
+    races: list[str]
+    later: bool                                 # part of it is not published yet
 
 
 class PlannedEvent(Frozen):

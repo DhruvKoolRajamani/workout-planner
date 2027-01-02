@@ -1,0 +1,7 @@
+[Unit]
+Description=Run the tunnel with the updated cloudflared
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/bin/sleep 30
+ExecStart=/usr/bin/systemctl try-restart workout-planner-tunnel.service

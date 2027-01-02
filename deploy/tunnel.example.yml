@@ -2,7 +2,12 @@
 tunnel: 00000000-0000-0000-0000-000000000000
 ingress:
   - hostname: planner.example.com
-    service: https://localhost:8443
+    path: ^/apple-health$                            # the iPhone cannot do a browser login; the planner asks for the phone's own key
+    service: https://127.0.0.1:8443
+    originRequest:
+      originServerName: your-name.duckdns.org
+  - hostname: planner.example.com
+    service: https://127.0.0.1:8443
     originRequest:
       originServerName: your-name.duckdns.org        # the name on the planner's own certificate
       access:                                        # refuse whatever did not pass the Cloudflare login

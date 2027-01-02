@@ -464,7 +464,12 @@ def draw(page):
                 for a in extra:
                     ui.label(f"{a.name}: done").classes("text-sm")
                 if not here and not extra:
-                    ui.label("Rest day").classes("text-sm")
+                    away = any(t.start <= v.today <= t.end for t in v.trips)
+                    ui.label("Travel day. Nothing planned." if away else "Rest day").classes("text-sm")
+                if v.today in v.eased:
+                    ui.label(f"Kept easy {v.eased[v.today]}.").classes("soft")
+                if any(t.start == v.today + timedelta(1) for t in v.trips):
+                    ui.label("You travel tomorrow.").classes("soft")
                 if v.checked:
                     ui.label(f"Plan checked {v.checked.at}: {v.checked.text}").classes("soft").props('data-testid="checked"')
             with ui.row().classes("items-center gap-1"):

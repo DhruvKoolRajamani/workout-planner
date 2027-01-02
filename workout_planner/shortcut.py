@@ -7,16 +7,16 @@ from uuid import NAMESPACE_URL, uuid5
 
 NAME = "Planner Health"
 DAYS = 14
-# (heading, name inside Shortcuts, unit, how). Shortcuts' own names differ from the Health app's, and a wrong one finds nothing. Shortcuts stops at the first kind without any data, so each group is sent before the next
+# (heading, name inside Shortcuts, unit, how). Shortcuts' own names differ from the Health app's, and a wrong one turns into Steps or finds nothing. Shortcuts stops at the first kind without any data, so each group is sent before the next
 # is read, and what a phone is likely to lack comes last. Sleep and HRV go together: HRV counts while asleep.
 GROUPS = (
     (("resting_hr", "Resting Heart Rate", "count/min", "all"), ("steps", "Steps", "count", "day"), ("active_energy", "Active Calories", "kcal", "day")),
     (("sleep", "Sleep", None, "all"), ("hrv", "Heart Rate Variability", "ms", "all")),
     (("exercise", "Exercise Time", "min", "day"),),
     (("respiration", "Respiratory Rate", "count/min", "all"),),
-    (("vo2max", "VO2 Max", None, "last"),),
+    (("vo2max", "Cardio Fitness", None, "last"),),
     (("walking_hr", "Walking Heart Rate Average", "count/min", "all"),),
-    (("weight", "Weight", None, "last"),),
+    (("weight", "Body Mass", None, "last"),),
     (("oxygen", "Oxygen Saturation", "%", "all"),))
 SLOT = "\ufffc"                                  # stands for a variable inside a text
 ISO = "yyyy-MM-dd'T'HH:mm:ssZZZZZ"
@@ -47,6 +47,13 @@ def of_item(prop):
     if "Date" in prop:
         more.append({"Type": "WFDateFormatVariableAggrandizement", "WFDateFormatStyle": "Custom", "WFDateFormat": ISO})
     return {"Type": "Variable", "VariableName": "Repeat Item", "Aggrandizements": more}
+
+
+def here(prop):
+    return output("location", "Current Location") | {"Aggrandizements": [{"Type": "WFPropertyVariableAggrandizement", "PropertyName": prop}]}
+
+
+NOW = {"Type": "CurrentDate", "Aggrandizements": [{"Type": "WFDateFormatVariableAggrandizement", "WFDateFormatStyle": "Custom", "WFDateFormat": ISO}]}
 
 
 def fields(**values):
@@ -84,29 +91,29 @@ def lines(kind, name, unit, how):
             action("text.combine", UUID=_id(kind + "-text"), WFTextSeparator="New Lines", text=attach(output(kind + "-rows", "Repeat Results")))]
 
 
-def build(send_to, page):
-    """The Shortcut as a dictionary. It opens the planner first, so that works away from home too, and then sends."""
-    acts = [action("comment", WFCommentActionText="Opens the workout planner, then sends it your Apple Health data. Put it on the home screen in place of the planner."),
-            action("gettext", UUID=_id("page"), CustomOutputName="Planner page", WFTextActionText=page),
-            action("gettext", UUID=_id("key"), CustomOutputName="Planner key", WFTextActionText=""),
-            action("openurl", WFInput=text(output("page", "Planner page")))]
-    ask = lambda index, what, default="": {"ActionIndex": index, "Category": "Parameter", "ParameterKey": "WFTextActionText", "Text": what, "DefaultValue": default}
-    for n, group in enumerate(GROUPS):
+def build(send_to):
+    """The Shortcut as a dictionary. It sends and opens nothing, so it can run unseen."""
+    acts = [action("comment", WFCommentActionText="Sends your Apple Health data to the workout planner."),
+            action("gettext", UUID=_id("key"), CustomOutputName="Planner key", WFTextActionText="")]
+    for n, group in enumerate((*GROUPS, None)):
         body = []
-        for kind in group:
+        for kind in group or ():
             acts += lines(*kind)
             body += [f"{kind[0]}\n", output(kind[0] + "-text", "Combined Text"), "\n"]
+        if not group:                            # last, as the Shortcut stops here on a phone that does not allow it
+            acts.append(action("getcurrentlocation", UUID=_id("location")))
+            body = ["location\n", NOW, " | ", here("Latitude"), " | ", here("Longitude")]
         acts += [action("gettext", UUID=_id(f"body-{n}"), WFTextActionText=text(*body)),
                  action("downloadurl", UUID=_id(f"send-{n}"), WFURL=send_to, WFHTTPMethod="POST", ShowHeaders=True, WFHTTPBodyType="JSON",
                         WFHTTPHeaders=fields(Authorization=text("Bearer ", output("key", "Planner key"))),
                         WFJSONValues=fields(data=text(output(f"body-{n}", "Text"))))]
     return {"WFWorkflowMinimumClientVersion": 900, "WFWorkflowMinimumClientVersionString": "900", "WFWorkflowClientVersion": "1146.14",
             "WFWorkflowIcon": {"WFWorkflowIconStartColor": 4292093695, "WFWorkflowIconGlyphNumber": 59511},
-            "WFWorkflowImportQuestions": [ask(1, "Which planner page should it open?", page),
-                                          ask(2, "Paste your key from the planner: Settings, Apple Health, Create key.")],
+            "WFWorkflowImportQuestions": [{"ActionIndex": 1, "Category": "Parameter", "ParameterKey": "WFTextActionText", "DefaultValue": "",
+                                           "Text": "Paste your key from the planner: Settings, Apple Health, Create key."}],
             "WFWorkflowInputContentItemClasses": [], "WFWorkflowOutputContentItemClasses": [], "WFWorkflowTypes": [], "WFQuickActionSurfaces": [],
             "WFWorkflowHasShortcutInputVariables": False, "WFWorkflowActions": acts}
 
 
-def file(send_to, page):
-    return plistlib.dumps(build(send_to, page), fmt=plistlib.FMT_BINARY)
+def file(send_to):
+    return plistlib.dumps(build(send_to), fmt=plistlib.FMT_BINARY)

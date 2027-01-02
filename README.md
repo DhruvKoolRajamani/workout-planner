@@ -144,19 +144,48 @@ hard work ([Filipas 2022](https://pubmed.ncbi.nlm.nih.gov/34792817/), in well-tr
 ([Llanos-Lagos 2024](https://link.springer.com/article/10.1007/s40279-023-01978-y)), and long runs and volume
 ([Fokkema 2020](https://pubmed.ncbi.nlm.nih.gov/32421886/), an association, not proof). The recovery days after a race are common coaching practice; no good study was found.
 
+## Travel
+
+**Travel** on the Plan page takes the first and last day away, whether you can run or use a gym there, and if you fly the longest flight and the time difference.
+It shows what would change before anything is saved.
+
+![Travel preview for a weekend away: what moves, what gets easier and what is left out](docs/travel.png)
+
+- **Where training goes:** the long run comes first, then the hard run, the long or hard ride, and legs, pull and push. Each moves to the nearest free day of the same week,
+  before the trip if possible. An easy session may make room. What finds no place is left out and never made up. Rides never stay on trip days, as the bike is at home.
+- **On the trip:** without a run or gym ticked the days are empty. **Add a run** and **Add gym** are on each day, and anything recorded counts. On the travel days a run is easy and at most 45 minutes; gym is the light version.
+- **After a flight of 3 hours or more** nothing is hard the next day. From 3 time zones on, nothing is hard for a day per zone going east and half a day per zone going west, at most 4 days.
+- **Your own changes stay.** Sessions you moved are kept, unless you choose **Plan those again too**. Cancelling puts back what is still ahead.
+- **Jet lag from the phone:** the dates in a Health sync carry the phone's time zone, so a move of 3 zones or more eases the days after it without entering a trip.
+  With the location step (Settings, Apple Health, Notice travel and jet lag) a journey of 2000 km within a zone counts as one day. Only the latest position is kept, rounded to about 10 km.
+  It needs the phone to reach the planner while away, so a `public` name (see Apple Health). With only a home address the journey is noticed when you are back.
+
+The 3 hours, the 3 zones and the days per zone follow the [consensus statement on travel fatigue and jet lag in athletes](https://link.springer.com/article/10.1007/s40279-021-01502-0) (2021),
+which calls its evidence mostly weak and advises low to moderate intensity on arrival. It gives no amount to cut: the 45 minutes, the 4 days and the 2000 km are this planner's own caution.
+
+A session dragged to another day on the Intervals.icu calendar is taken over as your move.
+
 ## Apple Health
 
 Intervals.icu gets no sleep or HRV from some watches, and only an iPhone can read its Health data. So a Shortcut on the phone sends it: each athlete makes a key
 under Settings, Apple Health, and follows the steps there. No developer account or extra app is needed.
 
+![Apple Health in Settings: the key, recent syncs with their network address, and the setup steps](docs/health.png)
+
 - `workout_planner/shortcut.py` builds the finished Shortcut, offered as a download there. A Mac signs it once (`shortcuts sign`); it asks for the key when it is added,
-  so the file holds no secret. Used as the home screen icon it opens the planner and sends the data each time. iOS cannot start a Shortcut when a pinned web page opens.
+  so the file holds no secret. It sends and opens nothing. An automation in Shortcuts can run it every morning; iOS cannot start one when a pinned web page opens.
+- After adding it, check the **Type** of every Find Health Samples. Shortcuts turns a name it does not know into Steps, and the names it stores are not documented.
 - The Shortcut posts one text to `/apple-health` with the key as a bearer token. The key can only add Health data; the planner stores a digest of it.
 - The text has a heading per kind (`hrv`), then its start dates, then its values, one per line; `sleep` has end dates in between. `workout_planner/health.py` turns
   that into one row a day in the athlete's `health` column, in the same Parquet file as everything else.
 - Sleep counts for the day you wake up. HRV counts only while asleep, if there is sleep data. Where Intervals.icu has HRV or resting heart rate itself, that wins.
 - Steps, active energy and exercise need a filter on the watch as Source, or Shortcuts counts the watch and the iPhone both. The file cannot set it, as the name differs per person.
-- It works on the home network. Through a public name protected by Cloudflare Access the Shortcut cannot sign in; missed days arrive with the next run.
+- With a `public` name the Shortcut sends there, so it works anywhere. It cannot pass a browser login, so exactly that one path skips it, in two places:
+  an Access application for `<public>/apple-health` with a **Bypass** policy for everyone, and the first rule in `deploy/tunnel.example.yml`.
+  What is open to the internet is then this one path: it takes a valid key and never returns stored data. A sender (one IPv4 address or one IPv6 /64) waits 15 minutes after 10 wrong keys.
+- Whoever has the key can send false data, which changes the plan, so treat the key and copies of the Shortcut as secret. Settings lists the recent syncs and where they came from.
+  Values older than a month can be filled in but not replaced. **New key** locks the old one out.
+- Without a `public` name it works on the home network. Missed days arrive with the next run.
 
 ## Terminal
 
@@ -175,6 +204,8 @@ The web app and `./wp` do the same things to the same data.
 | `./wp switch fri sat` | Exchange two whole days |
 | `./wp move sat sun --slot run` / `./wp skip fri` / `./wp add sun mobility` | Move, drop or add one session |
 | `./wp feel tired` / `./wp feel tired --evening` | Morning and evening check-in: fresh, normal, tired or exhausted |
+| `./wp trip 2027-01-09 2027-01-10 --run --flight long --zones 6 --show` | Plan around days away; `--show` only shows it. Undo with `./wp cancel-trip 2027-01-09` |
+| `./wp adjusted` | End the easy days after a change of time zone |
 | `./wp rest-day wed` / `./wp train-anyway wed` | Clear a whole day / undo a rest day |
 | `./wp check` / `./wp as-planned today` | Check the plan against your recovery, as after a sync / undo a harder session |
 | `./wp refresh` | Re-plan the rest of the week from recorded load |
@@ -207,6 +238,9 @@ fitter or tired; only the FTP and threshold tests are meant for resetting zones.
 changing the code, `config.toml`, `config.local.toml` or `.env`: the service uses its own copy in `/opt/workout-planner` and keeps its data in `/var/lib/workout-planner`.
 It runs as the user `workout-planner`, which cannot read home folders or `/mnt`, use Docker, or change its own code.
 
+`deploy/workout-planner.nft` keeps the planner and its tunnel from opening connections to the home network or to other services on this machine, so a break-in would stay inside them.
+Once a day the planner asks [OSV](https://osv.dev) whether an installed Python package has a known security problem and shows the answer in Settings. New versions of `cloudflared` install themselves and restart the tunnel.
+
 - Open `http://<its address>:8090` from the home network.
 - Sign in with your Intervals.icu athlete ID and API key (Intervals.icu: Settings, Developer Settings). Intervals.icu confirms whose key it is, and
   it is kept in `logins/<athlete>.json` in the data folder, readable by the server's user only. After changing the key there, sign in again; that signs your other devices out.
@@ -228,8 +262,10 @@ It runs as the user `workout-planner`, which cannot read home folders or `/mnt`,
   machine's address under its DNS rebind protection. If the name does not resolve, `https://<its address>:8443` still works after a browser warning.
 - From outside: `public` in `config.local.toml` names an address that reaches the planner through a Cloudflare Tunnel, `deploy/workout-planner-tunnel.service`.
   Never forward ports on the router. Cloudflare asks for a login first (Zero Trust, Access controls, an Allow policy lists the emails), and the
-  tunnel refuses whatever did not pass it. To let someone else in, add their email there and their athlete ID to `WP_ATHLETES`.
+  tunnel refuses whatever did not pass it, except the phone's `/apple-health`. To let someone else in, add their email there and their athlete ID to `WP_ATHLETES`.
   Its settings follow `deploy/tunnel.example.yml`, installed as `/etc/cloudflared/workout-planner.yml`; its key is `/etc/cloudflared/workout-planner.json`, readable by root only. Never commit either.
+  At Cloudflare also turn on Always Use HTTPS, a minimum TLS version of 1.2, DNSSEC, and a rate limiting rule for `/apple-health` (30 requests in 10 seconds is plenty for the Shortcut).
+  Delete the API token that `cloudflared login` leaves behind; the tunnel does not need it.
   To close the door: `sudo systemctl disable --now workout-planner-tunnel`. The home address keeps working.
 
 ## Data limits

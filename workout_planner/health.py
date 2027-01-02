@@ -11,11 +11,14 @@ from hashlib import sha256
 from statistics import mean
 from zoneinfo import ZoneInfo
 
-from . import state
+from . import state, travel
 from .config import athlete_config, login
-from .models import HealthDay, HealthKind, Wellness
+from .models import HealthDay, HealthKind, Phone, Sync, Wellness
 
+STAMP = re.compile(r"\b\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d)?(?:Z|[+-]\d\d:?\d\d)")
 KEEP = 400                                      # days
+SETTLED = 31                                    # days after which a stored value can no longer be replaced, so a stolen key cannot rewrite the past
+SYNCS = 20                                      # uses of the key to remember, one a day for each sender
 # What a heading may be: (kind, lowest and highest believable value of a day)
 KINDS = {
     "hrv": HealthKind(how="mean", low=3, high=300), "resting_hr": HealthKind(how="mean", low=25, high=130),
@@ -60,7 +63,7 @@ def forget(athlete):
     with state.locked(athlete):
         s = state.load(athlete)
         s.health_key = s.health_at = None
-        s.health, s.health_problems = {}, {}
+        s.health, s.health_problems, s.phone, s.shifts, s.syncs = {}, {}, None, [], []
         state.save(athlete, s)
 
 
@@ -89,6 +92,8 @@ def moment(text, tz):
                 pass
         else:
             raise Unreadable(f"'{text[:40]}' is not a date. Set the date format to ISO 8601 with the time")
+    if not 2000 <= when.year <= 2100:
+        raise Unreadable(f"'{text[:40]}' is not a believable date")
     return when.astimezone(tz) if when.tzinfo else when.replace(tzinfo=tz)
 
 
@@ -106,6 +111,51 @@ def number(text, kind):
     if kind == "oxygen" and 0 < x <= 1:
         x *= 100
     return (x - 32) / 1.8 if kind == "wrist_temp" and x > 50 else x
+
+
+def stamp(text):
+    """A date with its time zone, or None if there is no such moment or zone."""
+    try:
+        when = datetime.fromisoformat(re.sub(r"([+-]\d\d)(\d\d)$", r"\1:\2", text))
+    except ValueError:
+        return None
+    return when if 2000 <= when.year <= 2100 and abs(when.utcoffset()) <= timedelta(hours=14) else None
+
+
+def whereabouts(text, tz):
+    """(the text without its location, the phone's whereabouts or None, what was wrong with the location).
+
+    Each date carries the phone's own time zone, so that is known even if the phone does not say where it is."""
+    place, rest, here = [], [], False
+    for line in text.splitlines():
+        word = line.strip().lower().rstrip(":")
+        here = word == "location" or here and NAMES.get(word.replace("_", " ")) is None
+        (place if here else rest).append(line)
+    newest = max(filter(None, map(stamp, STAMP.findall(text))), default=None)
+    lat = lon = problem = None
+    if cells := [c.strip() for line in place[1:] for c in line.split("|") if c.strip()]:
+        try:
+            lat, lon = (round(float(c.replace(",", ".")), 1) for c in cells[-2:])
+            if len(cells) != 3 or not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                raise ValueError
+        except ValueError:
+            lat = lon = None
+            problem = "The line has to be: date | latitude | longitude."
+    elif place:
+        problem = "Nothing arrived. Allow Shortcuts to use your location."
+    phone = newest and Phone(day=datetime.now(tz).date(), offset=round(newest.utcoffset().total_seconds() / 60), lat=lat, lon=lon,
+                             placed=datetime.now(tz).date() if lat is not None else None)
+    return "\n".join(rest), phone, bool(place), problem
+
+
+def travelled(s, phone):
+    """Remember where the phone is, and ease the days after a long journey."""
+    old = s.phone
+    if old and phone.lat is None:
+        phone = phone.model_copy(update={"lat": old.lat, "lon": old.lon, "placed": old.placed})
+    if old and old.day <= phone.day:
+        s.shifts = [x for x in travel.arrive(old, phone, s.shifts) if x.first > phone.day - timedelta(60)]
+    s.phone = phone
 
 
 def sections(text):
@@ -218,29 +268,48 @@ def merge(old, found, today):
         if not today - timedelta(KEEP) <= d <= today + timedelta(1):
             continue
         have = out.get(str(d), HealthDay())
-        out[str(d)] = have.model_copy(update={k: v for k, v in values.items() if v is None or d != first[k] or getattr(have, k) is None})
+        fixed = d < today - timedelta(SETTLED)
+        out[str(d)] = have.model_copy(update={k: v for k, v in values.items() if getattr(have, k) is None or not fixed and (v is None or d != first[k])})
     return dict(sorted(out.items()))
 
 
-def receive(athlete, text):
-    """(what to show on the phone, did anything arrive?)"""
+def receive(athlete, text, sender="unknown"):
+    """(what to show on the phone, did anything arrive?) Every use of the key is remembered, so the athlete can see one that is not theirs."""
     with state.locked(athlete):
+        message, saved = _receive(athlete, text)
         s = state.load(athlete)
-        tz = ZoneInfo(athlete_config(s.settings).athlete.timezone)
-        now = datetime.now(tz)
-        try:
-            found, counts, problems = read(text, tz)
-        except Unreadable as e:
-            return f"Not saved. {e}.", False
-        empty = [k for k, n in counts.items() if not n]
-        s.health_problems = {k: v for k, v in s.health_problems.items() if k not in counts} | problems | {k: "Nothing arrived." for k in empty}
-        if found:
-            s.health = merge(s.health, found, now.date())
-            s.health_at = f"{now:%Y-%m-%d %H:%M}"
+        now = f"{datetime.now(ZoneInfo(athlete_config(s.settings).athlete.timezone)):%Y-%m-%d %H:%M}"
+        same = next((x for x in s.syncs if x.sender == sender and x.at[:10] == now[:10]), None) or Sync(at=now, sender=sender, times=0)
+        s.syncs = [*(x for x in s.syncs if x is not same), same.model_copy(update={"at": now, "times": same.times + 1, "saved": same.saved or saved})][-SYNCS:]
         state.save(athlete, s)
-    lines = ["Saved: " + ", ".join(f"{k} {n} days" for k, n in counts.items() if n) + "." if found else "Nothing was saved."]
+    return message, saved
+
+
+def _receive(athlete, text):
+    s = state.load(athlete)
+    tz = ZoneInfo(athlete_config(s.settings).athlete.timezone)
+    now = datetime.now(tz)
+    try:
+        text, phone, asked, lost = whereabouts(text, tz)
+        found, counts, problems = read(text, tz) if text.strip() or not asked else ({}, {}, {})
+    except Unreadable as e:
+        return f"Not saved. {e}.", False
+    empty = [k for k, n in counts.items() if not n]
+    s.health_problems = {k: v for k, v in s.health_problems.items() if k not in counts} | problems | {k: "Nothing arrived." for k in empty}
+    if asked:
+        s.health_problems.pop("location", None)
+    if lost:
+        problems["location"] = s.health_problems["location"] = lost
+    if phone and (found or asked and not lost):
+        travelled(s, phone)
+    if found:
+        s.health = merge(s.health, found, now.date())
+        s.health_at = f"{now:%Y-%m-%d %H:%M}"
+    state.save(athlete, s)
+    kept = [f"{k} {n} days" for k, n in counts.items() if n] + ["location"] * (asked and not lost and phone is not None)
+    lines = ["Saved: " + ", ".join(kept) + "." if kept else "Nothing was saved."]
     lines += [f"Empty: {', '.join(empty)}. The phone may have been locked, or Shortcuts may not read it."] if empty else []
-    return "\n".join(lines + [f"{k}: {v}" for k, v in problems.items()]), bool(found)
+    return "\n".join(lines + [f"{k}: {v}" for k, v in problems.items()]), bool(kept)
 
 
 def fill(wellness, health):
@@ -254,8 +323,8 @@ def fill(wellness, health):
 
 
 def address(web, origin):
-    """Where the phone sends to: the home address, as it has to get there without a browser's sign-in."""
-    return (f"https://{web.domain}:{web.https_port}" if web.domain else origin.rstrip("/")) + "/apple-health"
+    """Where the phone sends to: the public name if there is one, as the phone is not always at home."""
+    return (f"https://{web.public}" if web.public else f"https://{web.domain}:{web.https_port}" if web.domain else origin.rstrip("/")) + "/apple-health"
 
 
 def latest(health, today):

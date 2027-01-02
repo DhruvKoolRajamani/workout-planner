@@ -152,11 +152,12 @@ def why(found):
     return ", ".join(s.text for s in found if s.points > 0)
 
 
-def clear(sessions, day, reason, rest_weekday, until, races=()):
+def clear(sessions, day, reason, rest_weekday, until, races=(), trips=()):
     """Empty a day. What fits on the week's planned rest day trades places with it, the rest is left out."""
     here = sorted((s for s in sessions if s.day == day and s.workout.sport != "Rest"), key=lambda s: not s.workout.hard)
     free = _monday(day) + timedelta(rest_weekday)
     usable = day < free <= until and not any(s.day == free for s in sessions) and not any(0 <= (r - free).days <= 3 for r in races)
+    usable = usable and not any(t.start <= free <= t.end for t in trips)
     moved, dropped, before = {}, [], set(planner.check(sessions))
     for s in here:
         s.day = free
