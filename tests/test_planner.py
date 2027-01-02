@@ -5,14 +5,14 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from workout_planner import library as lib
-from workout_planner import health, planner, recovery, shortcut, sync
+from workout_planner import dashboard, health, planner, recovery, shortcut, sync
 from workout_planner import strength, weather
 from workout_planner.adapt import adapt, apply_sickness, cap_growth, impromptu_load, spacing
 from workout_planner import actions
 from workout_planner.actions import parse_day, parse_sets
 from workout_planner.app import completed_load
 from workout_planner.config import athlete_config
-from workout_planner.models import Entry, Event, ExtraSport, HealthDay, Hour, Illness, LiftLog, LoadSummary, Pushed, RawActivity, Settings, SignUp, State, Wellness
+from workout_planner.models import CategoryLoad, Entry, FatigueTest, Event, ExtraSport, HealthDay, Hour, Illness, LiftLog, LoadSummary, Pushed, RawActivity, Settings, SignUp, State, Wellness
 
 SPEED, START = 2.9, date(2026, 12, 30)
 CFG = athlete_config(Settings())
@@ -162,8 +162,8 @@ def test_signs_of_fatigue_add_up():
     assert points([row(1, atl=49)]) == 1 and points([row(1, atl=53)]) == 2
     assert points([row(0, atl=70), row(1)]) == 0                       # today's row counts planned load
     assert points([row(1)], done=150) == 2                             # but what was done today counts for tomorrow
-    assert points([row(1, atl=49)], "tired") == 2 and points([row(1, atl=49)], "fresh") == 0
-    assert points([row(1)], "exhausted") == 2 and points([row(1, atl=49)], None, [5, 8]) == 2
+    assert points([row(1, atl=49)], recovery.felt("tired")[0]) == 2 and points([row(1, atl=49)], recovery.felt("fresh")[0]) == 0
+    assert points([row(1)], recovery.felt("exhausted")[0]) == 2 and points([row(1, atl=49)], None, [5, 8]) == 2
     low = recovery.signals([row(n, hrv=40 if n < 3 else 60, hrvSDNN=40 if n < 3 else 60, restingHR=58 if n < 3 else 48) for n in range(30)], t, g)
     assert [s.text.split(" ")[0] for s in low] == ["HRV", "resting"] and recovery.score(low) == 2
     assert points([Wellness(id=t - timedelta(1), ctl=5, atl=11)]) <= 1     # somebody who just started
@@ -928,3 +928,254 @@ def test_daytime_hrv_goes_once_there_are_nights():
 
 def test_a_dropped_kind_in_an_old_file_is_ignored():
     assert State(health={"2027-01-05": {"steps": 5, "dropped": None}}).health["2027-01-05"].steps == 5
+
+
+# ---------- dashboard ----------
+
+DAY = date(2027, 2, 1)
+back = lambda values: {DAY - timedelta(n): v for n, v in enumerate(values)}
+STEADY_HRV, STEADY_HR = [60, 65, 55] * 10, [50, 52, 48] * 10
+
+
+def test_recovery_score_weighs_hrv_heart_and_sleep():
+    score = lambda hrv, hr, slept: dashboard.recovery_score(DAY, back([hrv, *STEADY_HRV]), back([hr, *STEADY_HR]), {DAY: slept})
+    assert score(60, 50, 480) == (68, ["HRV", "resting HR", "sleep"])            # an ordinary day with enough sleep is just green
+    assert dashboard.recovery_state(score(60, 50, 480)[0]) == "good"
+    assert dashboard.recovery_state(score(54, 53, 420)[0]) == "warn" and dashboard.recovery_state(score(45, 60, 240)[0]) == "bad"
+    assert score(48, 50, 480)[0] < score(60, 54, 480)[0] < 68                    # HRV weighs most
+    assert [dashboard.recovery_state(x) for x in (100, 67, 66, 34, 33, 0, None)] == ["good", "good", "warn", "warn", "bad", "bad", "idle"]
+
+
+def test_recovery_score_says_what_it_lacks():
+    few = back([60, 61, 62])
+    score, parts = dashboard.recovery_score(DAY, few, back([50, *STEADY_HR]), {DAY: 480})
+    assert parts == ["resting HR", "sleep"] and score == 76                      # (60 x 0.3 + 100 x 0.2) / 0.5
+    ring = dashboard.recovery_ring(DAY, few, back([50, *STEADY_HR]), {DAY: 480})
+    assert "2 so far" in ring.note
+    assert dashboard.recovery_score(DAY, {}, {}, {DAY: 480})[0] is None
+    assert dashboard.recovery_ring(DAY, {}, back([None, *STEADY_HR]), {}).note == "No reading for today yet"
+
+
+def test_form_zones_and_strain():
+    assert [dashboard.form_zone(x)[1] for x in (26, 25, 6, 5, -5, -6, -30, -31)] == [
+        "Losing fitness", "Fresh", "Fresh", "Grey zone", "Grey zone", "Optimal training", "Optimal training", "High risk"]
+    ring = dashboard.strain_ring
+    assert [ring(x, 100, 40).state for x in (0, 50, 100, 130, 160)] == ["info", "info", "good", "warn", "bad"]
+    assert [ring(x, 0, 40).state for x in (0, 30, 60)] == ["good", "warn", "bad"] and ring(500, 100, 40).share == 1
+
+
+def test_warning_needs_both_signs():
+    w = lambda hr, form: dashboard.warning(DAY, back([hr, *STEADY_HR]), form)
+    assert w(56, -26) and not w(55, -26) and not w(56, -25) and not w(56, None)
+    assert not dashboard.warning(DAY, back([60, 50]), -40)
+
+
+def test_dashboard_from_the_data():
+    rows = [Wellness(id=DAY - timedelta(n), ctl=40 - n / 7, atl=45, ctlLoad=50, restingHR=50 + n % 3, hrvSDNN=60 + n % 5, hrv=99 if n == 3 else None) for n in range(1, 60)]
+    rows.append(Wellness(id=DAY, ctl=90, atl=90, ctlLoad=500))                   # today's row counts plans
+    week = {DAY: LoadSummary(date=DAY, byCategory=[CategoryLoad(category="Run", training_load=70)])}
+    run = RawActivity(id=1, type="Run", start_date_local=f"{DAY}T08:00:00", icu_hr_zone_times=[600, 300])
+    d = dashboard.build(DAY, rows, {str(DAY - timedelta(1)): HealthDay(sleep=400, deep=60)}, 80, 60, 100, {DAY + timedelta(1): 0}, week, [], [run, run.model_copy(update={"icu_hr_zone_times": None})])
+    assert len(d.days) == 90 and d.days[-1].day == DAY and d.days[-1].load == 60 and d.days[-1].fitness < 41
+    assert d.days[-2].sleep == 400 and d.days[-4].hrv == 63 and d.days[0].fitness is None
+    assert d.strain.value == "80" and d.recovery.state == "idle" and round(d.ramp.value, 1) == 1.3
+    assert d.ahead[0].fatigue < d.days[-1].fatigue + 6 and [w.run for w in d.weeks if w.start == DAY] == [70]
+    assert d.zones == [10, 5] and (d.zones_from, d.zones_of) == (1, 2)
+    empty = dashboard.build(DAY, [], {}, 0, 0, 0, {}, {}, [], [])
+    assert empty.form.value == "–" and empty.alert is None and empty.zones == []
+
+
+# ---------- after a sync ----------
+
+def real_app(today=date(2027, 1, 5), hr=45, atl=40, history=400, runs=250, trained=0, **state):
+    """The real App on invented data, without the network."""
+    from workout_planner.app import App
+    app = App.__new__(App)
+    monday = today - timedelta(today.weekday())
+    app.state, app.cfg, app.today, app.monday, app.start, app.until = State(**state), CFG, today, monday, START, monday + timedelta(13)
+    app.events, app.activities, app.gym, app.can_run = calendar(), [], [], True
+    app.actual = {today: trained} if trained else {}
+    app.speed, app.book, app.season = lib.Speed(SPEED), strength.LiftBook((), MINE), season()
+    app.wellness = [Wellness(id=today - timedelta(n), ctl=40, atl=atl, restingHR=hr if n == 0 else 50 + n % 3) for n in range(35)]
+    app.history, app.runs = ({monday - timedelta(7 * n): x for n in range(1, 5)} for x in (history, runs))
+    app.weather, app.now, app.summary = {}, None, {}
+    app.decide_rest()
+    return app
+
+
+def today_run(app):
+    return next(s for s in app.current()[0] if s.day == app.today and s.workout.sport == "Run").workout
+
+
+def test_recovered_makes_today_a_notch_harder(monkeypatch):
+    monkeypatch.setattr(actions, "finish", lambda app, m: m)
+    app = real_app()
+    before = today_run(app)
+    assert app.ready >= 67 and not app.signals
+    said = app.step_up(actions.MINE)
+    after = today_run(app)
+    assert "harder" in said and before.load < after.load <= before.load * 1.3 and "Harder than planned" in after.description
+    assert app.step_up(actions.MINE) == said and today_run(app).name == after.name          # a second sync adds nothing
+    app.signals = ["you feel tired"]
+    assert today_run(app).name == before.name                                               # tired since: as planned
+    app.signals = []
+    actions.as_planned(app)
+    assert today_run(app).name == before.name and "as planned" in app.step_up(actions.MINE)
+
+
+def test_when_nothing_is_made_harder():
+    said = lambda **k: real_app(**k).step_up(actions.MINE)
+    tue, done = date(2027, 1, 5), {"why": "", "about": ""}
+    assert "recovery is" in said(hr=51)
+    assert "training is done" in said(trained=40)
+    assert "ill" in said(sick=[Illness(start=date(2026, 12, 20), end=date(2026, 12, 24))])
+    assert "already made harder" in said(tuned={str(tue - timedelta(n)): {"key": f"k{n}", **done} for n in (2, 4)})
+    full = real_app()
+    full.room = lambda sessions: {"all": 50, "run": 0}
+    assert "limit" in full.step_up(actions.MINE)
+    assert "easy, next to a hard day" in said(today=date(2027, 1, 6)) or "nothing planned" in said(today=date(2027, 1, 6))
+    assert "nothing planned" in said(today=date(2027, 1, 8))                                # the weekly rest day stays empty
+    assert "easy week" in said(today=date(2027, 1, 26))                                     # the plan's recovery week
+    assert "Nothing made harder" in said(feel={str(tue): "tired"})
+    assert "rest day" in said(rests={str(tue): {"why": actions.MINE}})
+    picked = next(s.key for s in real_app().chosen() if s.day == tue and s.workout.sport == "Run")
+    assert "nothing planned" in said(choices={picked: {"pick": "easy-run"}})
+
+
+def test_recovered_takes_back_an_automatic_rest_day():
+    tue = date(2027, 1, 5)
+    keys = [s.key for s in real_app().chosen() if s.day == tue]
+    app = real_app(rests={str(tue): {"why": "form is -31% of fitness", "dropped": keys}})
+    assert not [s for s in app.chosen() if s.day == tue]
+    assert "no longer a rest day" in app.step_up(actions.MINE)
+    assert [s.key for s in app.chosen() if s.day == tue] == keys and today_run(app).name == today_run(real_app()).name      # back, not harder too
+    assert "no longer a rest day" in app.step_up(actions.MINE)
+    tired = real_app(atl=54)
+    tired.actual = {tue - timedelta(1): 60}
+    tired.decide_rest()
+    assert tired.state.rests and tired.new_rest == tue                                                     # while tired days still become rest days
+
+
+def test_room_shrinks_with_what_is_planned():
+    app = real_app()
+    sessions, _ = app.current()
+    room = app.room(sessions)
+    app.history[app.monday] = 40
+    assert app.room(sessions)["all"] == room["all"] - 40 and room["run"] <= 250 * CFG.guardrails.max_run_step * CFG.guardrails.load_tolerance
+
+
+def test_a_low_recovery_score_is_a_sign_of_fatigue_once():
+    t, g = date(2027, 2, 1), CFG.guardrails
+    rows = [Wellness(id=t - timedelta(n), ctl=40, atl=40, restingHR=50) for n in range(30)]
+    found = lambda rows, ready: [s.text for s in recovery.signals(rows, t, g, ready=ready)]
+    assert found(rows, 20) == ["recovery 20%"] and not found(rows, 34) and not found(rows, None)
+    high = [r.model_copy(update={"restingHR": 60}) if r.id > t - timedelta(3) else r for r in rows]
+    assert len(found(high, 20)) == 1 and found(high, 20)[0].startswith("resting HR")
+
+
+def test_every_harder_session_is_only_a_notch_harder():
+    speed = lib.Speed(SPEED)
+    made = [lib.quality_run(speed, k) for k in lib.QUALITY] + [lib.long_run(speed, 5), lib.long_run(speed, 18, 8), lib.easy_run(speed, 40), lib.easy_run(speed, 40, strides=6),
+            lib.easy_run(speed, 40, hills=6), lib.ride(60), lib.ride(70, tempo=True), lib.vo2_ride(), lib.threshold_ride()]
+    for w in made:
+        h = lib.harder(w, speed)
+        assert h and h.kind in (w.kind, "tempo_ride") and (w.load < h.load or "strides" in h.name) and w.load <= h.load <= w.load * 1.3, (w.name, w.load, h and h.name, h and h.load)
+        assert h.name != w.name and h.minutes >= w.minutes, (w.name, h.name)
+    assert lib.harder(lib.quality_run(speed, "vo2_4x4"), speed).name == "VO2 max 5 x 4 min"
+    assert lib.harder(lib.quality_run(speed, "tempo_short"), speed).name == "Tempo 3 x 8 min"
+    assert lib.harder(lib.mobility(), speed) is None and lib.harder(lib.rest_day(), speed) is None
+
+
+def test_the_plan_is_checked_once_after_the_phone_is_done(monkeypatch):
+    import time
+    from workout_planner import service
+    ran = []
+    monkeypatch.setattr(service, "SETTLE", 0.1)
+    monkeypatch.setattr(service, "check_now", ran.append)
+    for _ in range(8):
+        service.check_soon("i1")
+    time.sleep(0.4)
+    assert ran == ["i1"]
+
+
+# ---------- evening check-in ----------
+
+def test_the_evening_is_judged_against_the_morning():
+    points = lambda how, morning, trained: getattr(recovery.felt(how, morning, trained, True)[0], "points", 0)
+    assert points("tired", "normal", True) == 0                        # what training does
+    assert points("tired", "normal", False) == 1 and points("tired", "fresh", False) == 2
+    assert points("tired", "fresh", True) == 1 and points("tired", "tired", True) == 1
+    assert points("tired", None, True) == 1                            # nothing to compare with
+    assert all(points("exhausted", m, t) == 2 for m in (None, "fresh", "normal", "tired", "exhausted") for t in (True, False))
+    assert points("normal", "exhausted", True) == 0 and points("fresh", "tired", True) == -1
+    assert "normal after training" in recovery.felt("tired", "normal", True, True)[1]
+    assert "Better" in recovery.felt("normal", "tired", True, True)[1]
+
+
+def at(app, hour):
+    from datetime import datetime
+    app.clock = lambda: datetime(2027, 1, 5, hour)
+    return app
+
+
+def test_the_evening_decides_about_tomorrow(monkeypatch):
+    monkeypatch.setattr(actions, "finish", lambda app, m: m)
+    tue, wed = date(2027, 1, 5), date(2027, 1, 6)
+    app = at(real_app(trained=40), 21)
+    actions.feel(app, "normal")
+    assert "normal after training" in actions.feel(app, "tired", evening=True) and not app.signals and not app.state.rests
+    assert "full rest day" in actions.feel(app, "exhausted", evening=True)
+    assert list(app.state.rests) == [str(wed)] and "after a normal morning" in app.state.rests[str(wed)].why
+    actions.feel(app, "normal", evening=True)
+    assert not app.state.rests and "today" in app.step_up(actions.MINE)
+    idle = at(real_app(), 21)                                          # no training, and still two steps down
+    actions.feel(idle, "fresh")
+    actions.feel(idle, "tired", evening=True)
+    assert list(idle.state.rests) == [str(wed)]
+    actions.feel(idle, "normal")
+    assert not idle.state.rests and idle.tired                         # one step down only makes it easier
+    kept = at(real_app(rests={str(tue): {"why": "form is -31% of fitness"}}), 21)
+    actions.feel(kept, "normal", evening=True)
+    assert str(tue) in kept.state.rests                                # today's rest day is not undone at night
+    with pytest.raises(actions.Refused):
+        actions.feel(at(real_app(), 12), "tired", evening=True)
+
+
+def test_last_night_counts_until_the_morning_check_in(monkeypatch):
+    monkeypatch.setattr(actions, "finish", lambda app, m: m)
+    mon = date(2027, 1, 4)
+    app = at(real_app(evening={str(mon): "exhausted"}), 7)
+    assert app.signals == ["you felt exhausted last night"] and "Nothing made harder" in app.step_up(actions.MINE)
+    actions.feel(app, "fresh")
+    assert not app.signals and "harder" in app.step_up(actions.MINE)
+    late = at(real_app(), 1)                                           # after midnight it is still the day before
+    actions.feel(late, "tired", evening=True)
+    assert late.state.evening == {str(mon): "tired"} and late.signals == ["you felt tired last night"]
+
+
+def test_form_near_zero_has_no_sign():
+    assert [dashboard.form_ring(x).value for x in (-0.3, 0.3, -6.2, 4)] == ["0", "0", "-6", "+4"]
+
+
+def test_reading_again_skips_the_kept_copy(monkeypatch):
+    from workout_planner import service
+    reads = []
+    monkeypatch.setattr(service, "stamp", lambda athlete: 1)
+    monkeypatch.setattr(service, "_cache", {})
+    monkeypatch.setattr(service, "Kept", lambda **k: type("Kept", (), k))
+    monkeypatch.setattr(service, "read", lambda athlete, query: reads.append(1) or len(reads))
+    assert [service.view("i1"), service.view("i1"), service.view("i1", -1)] == [1, 1, 2]
+
+
+def test_a_harder_session_goes_when_the_morning_is_tired_but_not_at_night(monkeypatch):
+    monkeypatch.setattr(actions, "finish", lambda app, m: m)
+    app = at(real_app(), 8)
+    planned = today_run(app).name
+    actions.note_check(app.state, app.cfg, app.step_up(actions.MINE))
+    harder = today_run(app).name
+    at(app, 21)
+    actions.feel(app, "tired", evening=True)
+    assert today_run(app).name == harder != planned and app.state.checked
+    app.state.evening = {}
+    actions.feel(app, "tired")
+    assert today_run(app).name == planned and not app.state.checked

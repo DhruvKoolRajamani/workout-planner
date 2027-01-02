@@ -5,11 +5,11 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from . import library as lib
-from . import health, planner, recovery, state as st, weather
+from . import dashboard, health, planner, recovery, state as st, weather
 from .adapt import _monday, adapt, apply_sickness, cap_growth, spacing
 from .client import Intervals
 from .config import athlete_config, athlete_today, credentials, default_athlete
-from .models import FatigueTest, Session, SportSettings
+from .models import FatigueTest, Session, SportSettings, Tuned
 from .strength import LiftBook, results
 from .sync import RESULTS
 
@@ -61,10 +61,11 @@ class App:
         self.start = plan.publish_from or self.today
         self.until = self.state.until or _monday(self.today) + timedelta(13)
         self.events = self.client.events(self.start - timedelta(7), max(self.start + timedelta(300), self.today + timedelta(120)))
-        self.wellness = health.fill(self.client.wellness(min(self.start, self.today) - timedelta(40), self.today), self.state.health)
+        self.wellness = health.fill(self.client.wellness(self.today - timedelta(125), self.today), self.state.health)
         recent = self.client.activities(min(self.start, self.today - timedelta(42)), self.today)
         first = min(self.start, _monday(self.today), self.today - timedelta(1))
         self.activities = [a for a in recent if a.start_date_local[:10] >= str(first)]
+        self.recent = recent
         self.gym = recovery.gym_loads(recent, [x for x in self.state.lifts if x.date >= self.today - timedelta(42)])
         sports = self.client.sport_settings()
         run = next((s for s in sports if "Run" in s.types), SportSettings(types=[]))
@@ -77,7 +78,8 @@ class App:
         self.read_lifts()
         self.monday = _monday(self.today)
         self.actual = completed_load(self.client, min(self.monday, self.today - timedelta(3)), self.today)
-        self.summary = {w.date: w for w in self.client.summary(self.monday - timedelta(28), self.today)}
+        self.past_weeks = {w.date: w for w in self.client.summary(self.monday - timedelta(49), self.today)}
+        self.summary = {m: w for m, w in self.past_weeks.items() if m >= self.monday - timedelta(28)}
         self.history = {m: w.training_load or 0 for m, w in self.summary.items()}
         self.runs, self.rides = ({m: sum(c.training_load or 0 for c in w.byCategory or [] if c.category == kind)
                              for m, w in self.summary.items()} for kind in ("Run", "Ride"))
@@ -93,33 +95,112 @@ class App:
 
     def decide_rest(self):
         """Make today a full rest day if it is due, or tomorrow once today's training is done. A decision stays until you change it."""
-        self.signals, self.tired, self.rest_note, state, today = [], None, None, self.state, self.today
-        if any(not x.end or x.end >= today for x in state.sick):
-            return
+        self.signals, self.tired, self.rest_note, self.new_rest, state, today = [], None, None, None, self.state, self.today
+        self.ready, _ = dashboard.recovery_score(today, *dashboard.readings(self.wellness, state.health))
         active = lambda d: bool(self.actual.get(d) or any(a.start_date_local[:10] == str(d) for a in self.activities)
                                 or any(x.date == d for x in (*state.lifts, *state.impromptu)))
-        trained, yesterday = active(today), today - timedelta(1)
+        self.trained = trained = active(today)
+        yesterday, morning, night = today - timedelta(1), state.feel.get(str(today)), state.evening.get(str(today))
+        self.over = over = trained or bool(night)            # the next day to decide about is tomorrow
+        last = None if morning or night else state.evening.get(str(yesterday))       # counts until this morning's check-in
+        if last:
+            sign, self.feel_about = recovery.felt(last, state.feel.get(str(yesterday)), active(yesterday), True, " last night")
+        elif night:
+            sign, self.feel_about = recovery.felt(night, morning, trained, True, " tonight")
+        else:
+            sign, self.feel_about = recovery.felt(morning)
+        if any(not x.end or x.end >= today for x in state.sick):
+            return
         efforts = [a.icu_rpe for a in self.activities if a.icu_rpe and a.start_date_local[:10] in (str(today), str(yesterday))]
         efforts += [x.rpe for x in state.impromptu if x.date in (today, yesterday)]
-        feel = state.feel.get(str(today))
-        found = recovery.signals(self.wellness, today, self.cfg.guardrails, feel, efforts, self.actual.get(today, 0) if trained else None,
-                                 recovery.unseen(self.gym, state.impromptu), recovery.steady(self.gym, len(self.cfg.gym)))
+        found = recovery.signals(self.wellness, today, self.cfg.guardrails, sign, efforts, self.actual.get(today, 0) if over else None,
+                                 recovery.unseen(self.gym, state.impromptu), recovery.steady(self.gym, len(self.cfg.gym)), self.ready)
         self.signals = [s.text for s in found if s.points > 0]
-        day, points = today + timedelta(trained), recovery.score(found)
+        day, points = today + timedelta(over), recovery.score(found)
         if str(day) in state.rests or day > self.until:
             return
         if points >= 2:
             sessions = self.chosen()
             here = [s for s in sessions if s.day == day and s.workout.sport != "Rest"]
             picked = [s.workout.name for s in here if s.chosen or s.key in state.moves]
-            rested = not trained and not active(yesterday)
-            if here and feel == "exhausted" or here and not picked and not rested:
+            rested = not active(day - timedelta(1)) and not (sign and sign.points >= 2)       # a day off did not help: another one
+            spent = (night or morning or last) == "exhausted"
+            if here and spent or here and not picked and not rested:
+                self.new_rest = day
                 return self.rest(day, recovery.why(found), sessions)
             if here and picked and not rested:
                 self.rest_note = f"{day}: a full rest day would suit you ({recovery.why(found)}), but you picked {', '.join(picked)}, so it stays"
                 return
         if points >= 2 or points > 0 and any(s.alone for s in found):
             self.tired = recovery.why(found)
+
+    def clock(self):
+        return datetime.now(ZoneInfo(self.cfg.athlete.timezone))
+
+    def step_up(self, mine):
+        """Use a good recovery: take back a rest day that is no longer needed, or else make today's session a notch harder. Returns what
+        it did or why not. Only today: tomorrow has its own morning. mine: the reason on rest days the athlete asked for."""
+        state, today, g = self.state, self.today, self.cfg.guardrails
+        if any(not x.end or (today - x.end).days <= 14 for x in state.sick):
+            return "No change: you are ill or just were."
+        if self.signals:
+            return f"Nothing made harder: {', '.join(self.signals)}."
+        if self.ready is None:
+            return "No change: there is no recovery score for today yet."
+        if self.ready < recovery.RECOVERED:
+            return f"No change: recovery is {self.ready}%, and {recovery.RECOVERED}% is needed for more."
+        if self.over:
+            return f"No change: you are recovered, and today{"'s training is done" if self.trained else ' is over'}."
+        if t := state.tuned.get(str(today)):
+            return "No change: you want today as planned." if t.off else t.about
+        why, rest = f"recovery {self.ready}% and no signs of fatigue", state.rests.get(str(today))
+        if rest and not rest.off:
+            if rest.why == mine:
+                return "No change: you asked for a rest day today."
+            del state.rests[str(today)]
+            state.tuned[str(today)] = Tuned(key=None, why=why, about=f"Today is no longer a rest day: {why}. Its training is back as planned.")
+            return state.tuned[str(today)].about
+        week = self.season.program.get(self.monday)
+        races = planner.read_races(self.events, today - timedelta(7))
+        if not week or week.stage in ("recovery", "taper") or week.focus == "race" or any(w.recovery for w in self.season.weeks if w.start == self.monday):
+            return "No change: you are recovered, and this is an easy week on purpose."
+        if any(-7 <= (r.day - today).days <= 10 for r in races):
+            return "No change: you are recovered, and a race is too near for more."
+        recent = [t for d, t in state.tuned.items() if t.key and not t.off and str(today - timedelta(7)) < d < str(today)]
+        if len(recent) >= g.max_step_ups:
+            return f"No change: you are recovered, and {len(recent)} sessions were already made harder in the last 7 days."
+        sessions, _ = self.current()
+        room = self.room(sessions)
+        hard = {s.day for s in sessions if s.workout.hard or s.workout.leg_stress}
+        beside = hard & {today - timedelta(1), today + timedelta(1)}
+        here = [s for s in sessions if s.day == today and not s.chosen and not s.logged and s.key not in state.tests and s.workout.sport in ("Run", "Ride")]
+        why_not = "nothing planned today can be made harder"
+        for s in sorted(here, key=lambda s: (not s.workout.hard, s.workout.sport != "Run")):
+            old, new = s.workout, lib.harder(s.workout, self.speed)
+            steady = old.kind == "endurance_ride" or old.kind == "easy_run" and all(n == 1 for n, _ in old.blocks)
+            if not new:
+                continue
+            if steady and beside:            # easy days next to hard ones are what makes the hard ones work
+                why_not = "today is meant to be easy, next to a hard day"
+                continue
+            if new.load - old.load > min(room["all"], room["run"] if old.sport == "Run" else room["all"]):
+                why_not = "this week's load is at its limit"
+                continue
+            state.tuned[str(today)] = Tuned(key=s.key, why=why, about=f"Today is harder, {lib.bare(old.name)} -> {lib.bare(new.name)}: {why}.")
+            return state.tuned[str(today)].about
+        return f"No change: you are recovered, but {why_not}."
+
+    def room(self, sessions):
+        """Load that still fits into this week, over the plan and over what recent weeks allow."""
+        g, before = self.cfg.guardrails, [self.monday - timedelta(7 * n) for n in range(1, 5)]
+        left = [s.workout for s in sessions if self.today <= s.day <= self.monday + timedelta(6)]
+        target = next((w.target for w in self.season.weeks if w.start == self.monday), 0)
+        usual = lambda loads: sum(loads.get(m, 0) for m in before) / 4
+        out = {}
+        for name, loads, todo, limit in (("all", self.history, left, max(130, target, usual(self.history) * g.max_total_step)),
+                                         ("run", self.runs, [w for w in left if w.sport == "Run"], max(70, usual(self.runs) * g.max_run_step))):
+            out[name] = limit * g.load_tolerance - loads.get(self.monday, 0) - sum(w.load for w in todo)
+        return out
 
     def forecast(self, sessions):
         """{day: form going into it in % of fitness}, if you do what is planned."""
@@ -134,6 +215,17 @@ class App:
             now, day = recovery.step(now, load), day + timedelta(1)
             out[day] = round(recovery.percent(now))
         return out
+
+    def dashboard(self, sessions):
+        """Load as Intervals.icu counts it, so the curves match its own; only today's strain counts gym by effort."""
+        usual = [g.recorded for g in self.gym if g.id]
+        gym = sum(usual) / len(usual) if usual else 0
+        planned = lambda day, lifting: sum(lifting(s) if s.workout.kind.startswith("gym_") else s.workout.load for s in sessions if s.day == day)
+        days = [self.today + timedelta(n) for n in range(1, (self.until - self.today).days + 1)]
+        recorded = self.actual.get(self.today, 0)
+        return dashboard.build(self.today, self.wellness, self.state.health, recorded + recovery.unseen(self.gym, self.state.impromptu).get(self.today, 0), recorded,
+                               planned(self.today, lambda s: recovery.usual_gym(self.gym, s.workout.kind[4:])), {d: planned(d, lambda s: gym) for d in days},
+                               self.past_weeks, self.season.targets, self.recent)
 
     def rest(self, day, reason, sessions=None):
         races = [r.day for r in planner.read_races(self.events, self.today)]
@@ -227,6 +319,12 @@ class App:
         notes += spacing(sessions, self.today, self.actual, self.speed)   # after illness: a cancelled run needs no room
         sessions, more = adapt(sessions, dict(baseline), self.today, actual, self.state.impromptu,
                                self.tired, self.cfg, self.speed)
+        for s in sessions:           # a session the rules above left alone may be harder; fatigue since then takes that back
+            t = self.state.tuned.get(str(s.day))
+            fine = s.day < self.today or self.over and s.day == self.today or not self.signals
+            if t and t.key == s.key and not t.off and not s.chosen and fine and s.key not in ill and s.workout is planned[s.key] and (new := lib.harder(s.workout, self.speed)):
+                s.workout = new
+                new.description = f"Harder than planned: {t.why}.\n{new.description}"
         for s in sessions:           # last, so a session that was made easier keeps its test; not while ill
             if s.key in self.state.tests and s.key not in ill and lib.can_test(s.workout):
                 s.workout = lib.with_fatigue_test(s.workout, self.speed)

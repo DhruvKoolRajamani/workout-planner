@@ -4,6 +4,7 @@ Each builder returns a Workout whose steps are the single source for duration, d
 load and the Intervals.icu text, so those can never disagree with each other.
 Load = hours x intensity^2 x 100, intensity being the fraction of threshold pace or FTP.
 """
+import re
 from . import strength as gym
 from .models import FatigueTest, Step, Workout
 
@@ -287,6 +288,43 @@ def strength(which, stage, book, day, light_legs=False):
     name, minutes, text = gym.text(which, stage, book, day, light_legs)
     heavy = which in ("pull", "legs") and stage not in ("recovery", "taper") and not light_legs
     return Workout(kind=f"gym_{which}", name=name, sport="WeightTraining", purpose=gym.STAGES[stage].purpose, minutes=minutes, leg_stress=heavy, description=text)
+
+
+def _more(blocks):
+    """One more repeat, or with three or fewer, repeats about a tenth longer."""
+    at = max(range(len(blocks)), key=lambda i: blocks[i][0])
+    reps, (work, *rest) = blocks[at]
+    longer = work.seconds if reps > 3 else 60 * max(round(work.seconds / 60) + 1, round(work.seconds * 1.1 / 60))
+    new = (reps + (reps > 3), [work.model_copy(update={"seconds": longer}), *rest])
+    return [*blocks[:at], new, *blocks[at + 1:]], new[0], longer
+
+
+def bare(name):
+    return name.removesuffix(" (indoor)").removesuffix(" (outdoor)")
+
+
+def harder(w, speed):
+    """The same session one notch up, or None if it has no such version."""
+    if w.tested:
+        return None
+    if w.kind == "long_run":
+        miles = sum(s.miles or 0 for _, steps in w.blocks for s in steps)
+        fast = sum(s.miles or 0 for _, steps in w.blocks for s in steps if s.cue == "Marathon pace")
+        return long_run(speed, miles + min(1, max(0.5, round(miles * 0.1 * 2) / 2)), fast)
+    if w.kind == "easy_run":
+        fast = next(((n, steps[0].cue) for n, steps in w.blocks if n > 1), None)
+        if not fast:
+            return easy_run(speed, w.minutes, strides=6) if w.minutes >= 30 else None
+        return easy_run(speed, w.minutes + 5, **{"hills" if fast[1] == "Hill sprint" else "strides": fast[0] + 2})
+    if w.kind == "endurance_ride":
+        return ride(max(50, w.minutes), tempo=True) if w.minutes >= 40 else None
+    if w.kind == "tempo_ride":
+        return ride(w.minutes + 10, tempo=True)
+    if w.kind in ("quality_run", "vo2_ride", "threshold_ride"):
+        blocks, reps, seconds = _more(w.blocks)
+        size = f"{reps} x {seconds // 60:.0f} min" if seconds >= 60 else f"{reps} x {seconds:.0f} s"
+        return _build(w.kind, re.sub(r"\d+ x \d+ (min|s)\b", size, w.name), w.sport, w.purpose, w.coaching, blocks, speed, hard=w.hard)
+    return None
 
 
 def rest_day():

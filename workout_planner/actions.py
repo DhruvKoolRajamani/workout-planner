@@ -14,7 +14,7 @@ from . import planner, recovery, strength, sync, weather
 from .adapt import LOAD_PER_HOUR, _monday, impromptu_load
 from .app import App
 from .config import athlete_config
-from .models import (Activity, Added, CalendarView, Card, Counts, DayWeather, Entry, ExtraSport, GymLine, Illness, LiftLog, LiftView, Option,
+from .models import (Checked, Activity, Added, CalendarView, Card, Counts, DayWeather, Entry, ExtraSport, GymLine, Illness, LiftLog, LiftView, Option,
                      Outcome, Pick, PlannedEvent, RestDay, SeasonWeek, SettingsView, View, Wellness)
 
 D = date.fromisoformat
@@ -180,6 +180,7 @@ def swap(app, day, choice, slot=None, minutes=None, miles=None, indoor=None):
         recovery.release(app.state.rests, s.key)
         app.state.choices.pop(s.key, None)
         app.state.moves.pop(s.key, None)
+        _untune(app, s.key)
         return finish(app, f"{day}: back to the plan")
     can_do(app, choice)
     _untest(app, s)
@@ -412,15 +413,31 @@ def delete_sick(app, index, expect=None):
     return finish(app, f"Removed the illness from {x.start}")
 
 
-def feel(app, how):
-    """The daily check-in. It decides again whether a rest day is due."""
+EVENING, NIGHT = 17, 4                           # an evening check-in fits from 5 pm, and after midnight until 4 am for the day before
+
+
+def evening_day(app):
+    hour = app.clock().hour
+    return app.today if hour >= EVENING else app.today - timedelta(1) if hour < NIGHT else None
+
+
+def feel(app, how, evening=False):
+    """The check-ins of the day, morning and evening. Each decides again whether a rest day is due."""
     if how not in recovery.FEEL:
         raise Refused("Say fresh, normal, tired or exhausted.")
-    app.state.feel = {k: v for k, v in app.state.feel.items() if k > str(app.today - timedelta(60))} | {str(app.today): how}
-    app.state.rests = {k: r for k, r in app.state.rests.items() if k < str(app.today) or r.why == MINE}
+    day = evening_day(app) if evening else app.today
+    if not day:
+        raise Refused("The evening check-in is open from 5 pm.")
+    name = "evening" if evening else "feel"
+    setattr(app.state, name, {k: v for k, v in getattr(app.state, name).items() if k > str(app.today - timedelta(60))} | {str(day): how})
+    first = app.today + timedelta(bool(app.state.evening.get(str(app.today))))      # in the evening today is done, rest day or not
+    app.state.rests = {k: r for k, r in app.state.rests.items() if k < str(first) or r.why == MINE}
     app.decide_rest()
-    new = next((f" {k} is now a full rest day. {r.about}" for k, r in app.state.rests.items() if k >= str(app.today) and r.why != MINE), "")
-    return finish(app, f"Noted: {how}.{new}" + (" The next hard session is easier." if app.tired else ""))
+    t = app.state.tuned.get(str(app.today))
+    if t and not app.over and app.signals:
+        app.state.checked = None                 # it says today is harder, which no longer holds
+    new = next((f" {k} is now a full rest day. {r.about}" for k, r in app.state.rests.items() if k >= str(first) and r.why != MINE), "")
+    return finish(app, f"Noted: {how}. {app.feel_about}".strip() + new + (" The next hard session is easier." if app.tired else ""))
 
 
 def rest_day(app, day):
@@ -442,6 +459,49 @@ def train_anyway(app, day):
     app.state.rests[str(day)] = RestDay(why=r.why, off=True)
     app.tired = None
     return finish(app, f"{day}: back to training as planned")
+
+
+def _untune(app, key):
+    for d, t in app.state.tuned.items():
+        if t.key == key:
+            app.state.tuned[d] = t.model_copy(update={"off": True})
+
+
+def as_planned(app, day="today"):
+    """Take back the harder version of a session."""
+    day = parse_day(day, app.today)
+    t = app.state.tuned.get(str(day))
+    if day < app.today or not t or not t.key or t.off:
+        raise Refused(f"Nothing was made harder on {day}.")
+    _untune(app, t.key)
+    return finish(app, f"{day}: back to the plan")
+
+
+def check_plan(app):
+    """After a sync: rest or ease off if there are signs of fatigue, do more if you are recovered."""
+    if not app.state.settings.signed_up:
+        raise Refused("There is no plan yet.")
+    old = str(app.today - timedelta(60))
+    app.state.tuned = {d: t for d, t in app.state.tuned.items() if d > old}
+    said = app.step_up(MINE)
+    out = finish(app, "")
+    eased = [n for n in out.notes if app.tired and n.endswith(app.tired)]
+    if app.new_rest:
+        r = app.state.rests[str(app.new_rest)]
+        said = f"{app.new_rest:%A} is now a full rest day: {r.why}. {r.about}".strip()
+    elif eased:
+        said = "Made easier. " + " ".join(f"{n}." for n in eased)
+    elif app.rest_note:
+        said = app.rest_note + "."
+    if out.problems:
+        said += " The calendar has a problem: " + "; ".join(out.problems)
+    note_check(app.state, app.cfg, said)
+    app.save()
+    return out.model_copy(update={"message": said})
+
+
+def note_check(state, cfg, text):
+    state.checked = Checked(at=f"{datetime.now(ZoneInfo(cfg.athlete.timezone)):%Y-%m-%d %H:%M}", text=text)
 
 
 def location(app, place, message=None):
@@ -619,7 +679,8 @@ def view(app):
         return Card(done=a, key=s.key, day=s.day, slot=s.slot, name=e and e.name or w.name, sport=w.sport, kind=w.kind, minutes=w.minutes,
                     miles=round(w.km / 1.609, 1), load=recovery.usual_gym(app.gym, w.kind[4:]) if w.kind.startswith("gym_") else w.load, hard=w.hard, indoor=w.indoor, chosen=s.chosen or s.key in app.state.moves,
                     logged=s.logged, description=e and e.description or w.description,
-                    test=None if a or s.day < app.today else "added" if s.key in app.state.tests and w.tested else "can" if lib.can_test(w) else None)
+                    test=None if a or s.day < app.today else "added" if s.key in app.state.tests and w.tested else "can" if lib.can_test(w) else None,
+                    harder=t.why if not a and s.day >= app.today and (t := app.state.tuned.get(str(s.day))) and t.key == s.key and not t.off and w.description.find("Harder than planned") >= 0 else None)
 
     conditions = []
     for n in range(7):
@@ -634,7 +695,7 @@ def view(app):
     night, slept = health.latest(app.state.health, app.today)
     return View(
         today=app.today, until=app.until, approved=app.state.approved, place=app.place.name, rests={D(k): r for k, r in app.state.rests.items() if not r.off},
-        feel=app.state.feel.get(str(app.today)), signals=app.signals, health_day=night, health=slept, health_at=app.state.health_at, health_key=bool(app.state.health_key), health_problems=app.state.health_problems, forecast=app.forecast(sessions),
+        feel=app.state.feel.get(str(app.today)), evening_day=(tonight := evening_day(app)), evening=app.state.evening.get(str(tonight)), feel_about=app.feel_about, signals=app.signals, checked=app.state.checked, dash=app.dashboard(sessions), health_day=night, health=slept, health_at=app.state.health_at, health_key=bool(app.state.health_key), health_problems=app.state.health_problems, forecast=app.forecast(sessions),
         fitness=now.ctl, fatigue=now.atl, form=now.ctl - now.atl if now.ctl is not None and now.atl is not None else None,
         vo2max=next((x.vo2max for x in reversed(app.wellness) if x.vo2max), None),
         actual=app.actual, weather=conditions, sessions=cards, unplanned=[a for a in done if a.id not in shown], notes=notes,

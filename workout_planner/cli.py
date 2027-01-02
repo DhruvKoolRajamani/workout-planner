@@ -158,10 +158,12 @@ def main(argv=None):
     command("switch", acts(lambda app, a: do.switch(app, a.date, a.to, a.force)), "exchange two whole days", day, to, flag("--force"))
     command("move", acts(lambda app, a: do.move(app, a.date, a.to, a.slot, a.force)), "move one session", day, to, slot, flag("--force"))
     command("skip", acts(lambda app, a: do.skip(app, a.date, a.slot)), "drop a session", day, slot)
-    command("feel", acts(lambda app, a: do.feel(app, a.how)), "how you feel today; decides whether you need a full rest day",
-            (("how",), {"choices": list(recovery.FEEL)}))
+    command("feel", acts(lambda app, a: do.feel(app, a.how, a.evening)), "how you feel today; decides whether you need a full rest day",
+            (("how",), {"choices": list(recovery.FEEL)}), flag("--evening", "at the end of the day, compared with this morning"))
     command("rest-day", acts(lambda app, a: do.rest_day(app, a.date)), "clear a whole day", day)
     command("train-anyway", acts(lambda app, a: do.train_anyway(app, a.date)), "undo a rest day", day)
+    command("check", acts(lambda app, a: do.check_plan(app)), "what runs after each Health sync: ease off or rest if tired, do more if recovered")
+    command("as-planned", acts(lambda app, a: do.as_planned(app, a.date)), "take back a session that was made harder", day)
     command("refresh", acts(lambda app, a: do.refresh(app)), "re-plan the rest of the week from what you actually did")
     command("next", cmd_next, "generate the following week")
     command("start-over", acts(lambda app, a: do.start_over(app)), "delete all upcoming planned workouts and generate this week again")

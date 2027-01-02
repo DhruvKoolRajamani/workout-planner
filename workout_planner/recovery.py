@@ -11,6 +11,7 @@ from . import planner
 from .adapt import LOAD_PER_HOUR
 from .models import GymLoad, RestDay, Signal
 
+RUN_DOWN, RECOVERED = 34, 67                    # recovery scores: red below the first, green from the second
 FEEL = {"fresh": -1, "normal": 0, "tired": 1, "exhausted": 2}
 
 
@@ -97,15 +98,37 @@ def percent(x):
     return 100 * (x[0] - x[1]) / max(x[0], 25)               # a beginner's first weeks are not an alarm
 
 
-def signals(wellness, today, g, feel=None, efforts=(), done=None, more=None, start=0):
-    """done: today's recorded load once today's training is over; the question is then about tomorrow."""
+def felt(how, morning=None, trained=False, evening=False, when=""):
+    """(the sign in a check-in or None, what the evening says next to the morning).
+
+    The evening replaces the morning, and the change between them is judged by the day: a step down to tired is what training does, the
+    same without training is not, and two steps down without training count once more."""
+    if not how:
+        return None, ""
+    order = list(FEEL)
+    points, text, about = FEEL[how], f"you {'felt' if evening else 'feel'} {how}{when}", ""
+    if evening and morning:
+        worse = order.index(how) - order.index(morning)
+        if worse > 0 and trained and worse == 1 and how == "tired":
+            return None, "A little more tired than this morning, which is normal after training."
+        if worse > 0:
+            about = f"Worse than this morning{'' if trained else ', without training'}."
+            text += f", after a {morning} morning"
+            points += worse >= 2 and not trained and how == "tired"
+        elif worse < 0:
+            about = "Better than this morning, so this morning no longer counts."
+    return Signal(points=points, text=text, alone=how == "tired") if points else None, about
+
+
+def signals(wellness, today, g, feel=None, efforts=(), done=None, more=None, start=0, ready=None):
+    """done: today's recorded load once today's training is over; the question is then about tomorrow. feel: the sign from felt(). ready: today's recovery score."""
     out = []
     now = fitness(wellness, today + timedelta(0 if done is None else 1), done, more, start)
     f = percent(now) if now else 0
     if f <= g.form_tired:
         out.append(Signal(points=2 if f <= g.form_rest else 1, text=f"form is {f:.0f}% of fitness"))
-    if feel and FEEL[feel]:
-        out.append(Signal(points=FEEL[feel], text=f"you feel {feel}", alone=feel == "tired"))
+    if feel:
+        out.append(feel)
     if efforts and max(efforts) >= 8:
         out.append(Signal(points=1, text=f"effort {max(efforts):.0f}/10 in the last two days"))
     rows = {r.id: r for r in wellness}
@@ -116,6 +139,8 @@ def signals(wellness, today, g, feel=None, efforts=(), done=None, more=None, sta
             continue               # missing data is not a signal
         if (mean(recent) > mean(base) + g.rhr_rise) if field == "restingHR" else (mean(recent) < mean(base) * g.hrv_drop):
             out.append(Signal(points=1, text=f"{name} {mean(recent):.0f} vs usual {mean(base):.0f}", alone=True))
+    if ready is not None and ready < RUN_DOWN and not any(s.text.startswith(("HRV", "resting HR")) for s in out):      # else it counts twice
+        out.append(Signal(points=1, text=f"recovery {ready}%", alone=True))
     return out
 
 

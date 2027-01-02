@@ -78,6 +78,7 @@ class Guardrails(Frozen):
     load_tolerance: Num
     hrv_drop: Num
     rhr_rise: Num
+    max_step_ups: int = 2                       # harder sessions in 7 days because of good recovery
 
 
 class SportWeather(Frozen):
@@ -229,6 +230,20 @@ class RestDay(Frozen):
     off: bool = False                           # the athlete chose to train anyway
 
 
+class Tuned(Frozen):
+    """What a good recovery changed about a day: one session made harder, or a rest day that was no longer needed taken back."""
+    key: str | None                             # the harder session
+    why: str
+    about: str
+    off: bool = False                           # the athlete wants it as planned
+
+
+class Checked(Frozen):
+    """The last look at the plan after a sync."""
+    at: str
+    text: str
+
+
 class GymLoad(Frozen):
     """One finished gym session, by how hard it was instead of by heart rate alone."""
     day: Date
@@ -297,8 +312,11 @@ class State(Record):
     impromptu: list[ExtraSport] = []
     lifts: list[LiftLog] = []
     sick: list[Illness] = []
-    feel: Keyed[Feel] = {}                      # the daily check-in
+    feel: Keyed[Feel] = {}                      # the morning check-in
+    evening: Keyed[Feel] = {}                   # the one at the end of the day
     rests: Keyed[RestDay] = {}
+    tuned: Keyed[Tuned] = {}                    # by day
+    checked: Checked | None = None
     pushed: Keyed[Pushed] = {}
     linked: Keyed[Date] = {}                    # planned gym sessions moved to the day their results were logged: where they were
     health: Keyed[HealthDay] = {}
@@ -525,6 +543,7 @@ class RawActivity(Remote):
     average_heartrate: Num | None = None
     icu_rpe: Num | None = None                  # 1 to 10
     icu_average_watts: Num | None = None
+    icu_hr_zone_times: list[Num] | None = None  # seconds
     paired_event_id: int | str | None = None
 
 
@@ -532,6 +551,7 @@ class Wellness(Remote):
     id: Date
     ctl: Num | None = None
     atl: Num | None = None
+    ctlLoad: Num | None = None                  # the day's load; for today it includes what is planned
     hrv: Num | None = None
     hrvSDNN: Num | None = None
     restingHR: Num | None = None
@@ -635,6 +655,7 @@ class Card(Frozen):
     logged: bool
     description: str
     test: Literal["can", "added"] | None        # the fatigue test: could be added, or was
+    harder: str | None = None                   # why it was stepped up, while that can be undone
 
 
 class DayWeather(Frozen):
@@ -680,6 +701,66 @@ class RaceView(Frozen):
     about: str                                  # how the plan treats it
 
 
+Status = Literal["good", "warn", "bad", "fresh", "info", "idle"]
+
+
+class Ring(Frozen):
+    value: str
+    share: float = Field(ge=0, le=1)
+    state: Status
+    word: str
+    note: str
+
+
+class Vital(Frozen):
+    value: Num | None
+    unit: str
+    state: Status
+    word: str
+    day: Date | None = None
+    base: Num | None = None
+
+
+class DashDay(Frozen):
+    day: Date
+    fitness: Num | None = None
+    fatigue: Num | None = None
+    form: Num | None = None
+    load: Num | None = None
+    hrv: Num | None = None
+    hrv_week: Num | None = None                 # mean of the last seven days
+    resting_hr: Num | None = None
+    sleep: Num | None = None
+    deep: Num | None = None
+    rem: Num | None = None
+    core: Num | None = None
+    awake: Num | None = None
+    recovery: int | None = None
+
+
+class DashWeek(Frozen):
+    start: Date
+    run: Num
+    ride: Num
+    target: Num | None                          # of running and riding together
+
+
+class Dashboard(Frozen):
+    recovery: Ring
+    strain: Ring
+    form: Ring
+    alert: str | None
+    days: list[DashDay]
+    ahead: list[DashDay]                        # if the plan is followed
+    weeks: list[DashWeek]
+    zones: list[int]                            # minutes in each heart rate zone, last four weeks
+    zones_from: int                             # activities with heart rate zones
+    zones_of: int
+    resting_hr: Vital
+    hrv: Vital
+    ramp: Vital
+
+
 class View(Frozen):
     today: Date
     until: Date
@@ -697,7 +778,12 @@ class View(Frozen):
     rests: dict[Date, RestDay]
     forecast: dict[Date, int]                   # form going into the coming days, % of fitness, gym included
     feel: Feel | None
+    evening_day: Date | None                    # the day an evening check-in is for, while it is time for one
+    evening: Feel | None
+    feel_about: str                             # what the evening says next to the morning
     signals: list[str]
+    checked: Checked | None = None
+    dash: Dashboard
     health_day: Date | None
     health: HealthDay | None                    # the last night
     health_at: str | None

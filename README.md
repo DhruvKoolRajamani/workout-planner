@@ -1,17 +1,79 @@
 # Workout planner
 
-Fills an Intervals.icu annual plan with dated, structured workouts and re-plans them from what you actually do. Several athletes can use it, each with their own plan.
-It never changes your targets, phases, notes or race: it only touches events it created (`external_id` starting `wp:`).
+Turns an [Intervals.icu](https://intervals.icu) annual plan into dated, structured runs, rides and gym sessions, and re-plans them from what you actually do,
+how you slept and how you feel. It runs on your own machine as a web app for laptop and phone, and several athletes can use it, each with their own plan.
 
-Plans are derived from each athlete's calendar and answers.
+It never changes your targets, phases, notes or races: it only touches events it created (`external_id` starting `wp:`).
+
+![Today tab: recovery, strain and form rings, the check-in, today's training and the fitness trend](docs/today.png)
+
+*Every picture here shows an invented athlete with made-up data.*
+
+- [A tour of the app](#a-tour-of-the-app)
+- [Setup](#setup) and [adding an athlete](#another-athlete)
+- [Rules](#rules) and [races](#races): how it decides
+- [Apple Health](#apple-health)
+- [Terminal](#terminal): the same from the command line
+- [Running the server](#running-the-server), [data](#data) and [data limits](#data-limits)
+
+## A tour of the app
+
+### Today
+
+The first page: how recovered you are, what to do about it, and the trends behind it.
+
+<img src="docs/today-phone.png" width="300" alt="Today tab on a phone, with the Sync Health button above the three rings">
+
+- **Recovery** (0 to 100): HRV against your 30-day average 50%, resting heart rate 30%, sleep against 8 hours 20%. An ordinary day scores 60 on the first two. What has no data leaves its weight to the rest, and each average needs 7 days.
+  It is a morning score and hardly moves during the day.
+- **Strain**: today's load against today's plan, gym counted by effort.
+- **Form**: fitness minus fatigue, in the zones Intervals.icu uses. Strain and form follow as your workouts reach Intervals.icu.
+- **How do you feel?** A check-in for the morning and, from 5 pm, one for the evening. Both steer the plan; see [Rules](#rules).
+- **Today's training** also says what the last check after a sync did, and why. *Keep as planned* takes a harder session back.
+- **Below that**: fitness, fatigue, form and HRV over 30 to 90 days with a forecast from the plan; resting heart rate, HRV, sleep and fitness ramp; load per day coloured by recovery; load per week
+  against the target; time in heart rate zones; 14 nights of sleep; and the numbers as a table.
+- A warning shows when resting heart rate is more than 5 above average while form is below -25.
+
+![Evening check-in: tired tonight after a fresh morning, and what that means](docs/evening.png)
+
+*The evening check-in is read against the morning's. Here, one without training in between.*
+
+### Plan
+
+![Plan tab: one card per day with weather, sessions and buttons to change them](docs/plan.png)
+
+This week and the next, a card per day with the weather and your form going in. *Change* swaps a session for another, moves or skips it; the bed clears a day and the plus adds something.
+Finished workouts show what you did. Tuesday's run here was made harder after a good night. *Next week* generates the following week, *Refresh week* re-plans the rest of this one, and nothing reaches your
+calendar before you press *Upload* the first time.
+
+### Calendar
+
+![Calendar tab: a day with its run and mobility session written out in steps](docs/calendar.png)
+
+What Intervals.icu holds for a day or a month, with every step written out. From there it reaches your watch or bike computer.
+
+### Gym
+
+![Gym tab: a push session with weight, reps and effort per set](docs/gym.png)
+
+Each exercise with its target, and boxes for what you did. What you log sets the next weights. Any exercise can be added, on any day, planned or not.
+
+### Log, Season and Settings
+
+![Season tab: how each race is treated, and the weekly target next to the planned load](docs/season.png)
+
+- **Season**: how each race is treated, and your weekly targets next to what is planned.
+- **Log**: unplanned sport by minutes and effort, illness, and what you logged before.
+- **Settings**: your answers from the sign-up form, weather city, exercises to avoid, and Apple Health.
 
 ## Setup
 
     cp .env.example .env && chmod 600 .env             # keys and secrets
     cp config.local.example.toml config.local.toml     # your location and domain names; delete what you do not need
-    ./deploy/install.sh       # the web app as a service under its own account
+    python3 -m venv .venv && .venv/bin/python -m pip install -e '.[web]'      # for ./wp and the tests
+    ./deploy/install.sh                                # the web app as a service under its own account
 
-Sign in on the web page, fill in the form, look the plan over and press Upload. Nothing reaches the calendar before that.
+Needs Linux with systemd, Python 3.11 or newer and an Intervals.icu account. Sign in at `http://<its address>:8090`, fill in the form, look the plan over and press Upload. Nothing reaches the calendar before that.
 `./wp` does the same from the terminal for the athlete in `.env`, or `./wp --athlete i123456 today` when several people have signed in.
 
 ## Another athlete
@@ -23,54 +85,22 @@ week now, hours, gym sessions, recent lifts, injuries, and which day is for what
 - Hard sessions appear only above a weekly load of 110. Races in the calendar or the form get a taper and an easy week after.
 - Runs need a threshold pace in their Intervals.icu settings.
 
-## Every day
-
-| Command | Effect |
-|---|---|
-| `./wp today` | Weather, today's plan, and everything you could do instead |
-| `./wp swap today long-run --miles 9` | Do something else |
-| `./wp swap tomorrow easy-ride --minutes 90 --indoor` | A trainer ride during meetings |
-| `./wp swap today original` | Undo |
-| `./wp fatigue-test sat` | Add the 3 min submaximal fatigue test to that day's run or ride (`--off` removes it) |
-| `./wp swap sat ftp-test-20` | Test your FTP; also `ftp-test-ramp`, and `threshold-test-run` for pace and heart rate |
-| `./wp switch fri sat` | Exchange two whole days |
-| `./wp move sat sun --slot run` / `./wp skip fri` / `./wp add sun mobility` | Move, drop or add one session |
-| `./wp feel tired` | Daily check-in: fresh, normal, tired or exhausted |
-| `./wp rest-day wed` / `./wp train-anyway wed` | Clear a whole day / undo a rest day |
-| `./wp refresh` | Re-plan the rest of the week from recorded load |
-
-The fatigue test uses the duration and target set in Intervals.icu (Settings, sport, Submaximal Fatigue Test). It shows whether you are
-fitter or tired; only the FTP and threshold tests are meant for resetting zones.
-
-## Every week
-
-`./wp next` reviews this week and generates the following one from the annual plan, limited by your last four weeks of load.
-
-## Other sport, illness, gym
-
-| Command | Effect |
-|---|---|
-| `./wp log squash 60 8` | Unplanned session: minutes, then RPE 1-10. Add `--tracked` if Intervals.icu already shows a load |
-| `./wp sick [--fever] [--date mon]` | Rest now. `./wp well` when symptoms are gone |
-| `./wp sick --date 2027-01-04 --until 2027-01-08` | Record an illness that is over |
-| `./wp gym` | Fill in today's gym session: `135x8 135x7 @8`, bodyweight `bwx6` |
-| `./wp lift bench 135x8 135x8` | Log one exercise |
-| `./wp start-over` | Delete all upcoming planned workouts and generate this week again |
-| `./wp unlog today` | Remove that day's gym and sport logs |
-| `./wp lifts` / `./wp blocks` | Current weights / how the gym work changes through the plan |
-
-`./wp status`, `./wp plan --details` and `./wp evaluate` show fitness, the schedule, and weekly targets against planned volume.
-
 ## Rules
 
-- **Load is only removed automatically.** Missed sessions are not made up; `refresh` tells you if one still fits.
+- **After each Health sync** the plan is checked and your calendar updated, about 20 seconds after the phone is done. Signs of fatigue ease the next hard session or make a rest day (below).
+  If recovery is 67% or more and there is no sign of fatigue, an automatic rest day for today is taken back; otherwise today's run or ride goes up one notch: a repeat more, a little longer, or strides or
+  tempo in an easy one. At most twice in 7 days (`max_step_ups`), only before you have trained, never next to a hard day if today is meant to be easy, in an easy or taper week, within 10 days of a race, in the
+  two weeks after illness, or beyond the growth limit. The weekly rest day and the days and sessions you picked stay. `./wp as-planned today` undoes it.
+- **Otherwise load is only removed automatically.** Missed sessions are not made up; `refresh` tells you if one still fits.
 - **Growth limit:** a week may exceed the 4-week average by 20% in total and 25% in running.
 - **Illness:** full rest, then easy-only for as long as you were ill (2-10 days, plus 3 with fever).
 - **Hard days:** at most two hard sessions a week besides the long run, never two hard runs in a row.
 - **Rest:** one weekday a week holds nothing at all. Another day becomes a full rest day when two points add up: form at -20% of fitness (1) or
   -30% (2), feeling tired (1) or exhausted (2), an effort of 8/10 or more in the last two days (1), HRV or resting heart rate well off your usual (1
-  each); feeling fresh takes one off. It is today, or tomorrow if you already trained. Its sessions trade places with the week's rest day if that is
+  each), or else a recovery score below 34% (1); feeling fresh takes one off. It is today, or tomorrow if you already trained or did the evening check-in. Its sessions trade places with the week's rest day if that is
   still ahead and they fit there, else they are left out. Days you picked yourself stay unless you feel exhausted. It is never automatic twice in a row.
+- **Evening check-in** (from 5 pm; after midnight until 4 am it is for the day before): it replaces the morning's, and the change between them counts. One step down to tired after training is normal and counts
+  for nothing. Without training it counts as tired, and from fresh to tired as two points, enough for a rest day tomorrow even after a day off. Feeling better cancels the morning. It holds until the next morning's check-in.
 - **Your picks** (marked `*`) are not trimmed to fit the week; other sessions are.
 - **Your calendar edits win:** events you change or delete in Intervals.icu are left alone.
 - **Weather:** a run goes outdoors at 0-25 C when sunny, a ride at 16-35 C when dry, if the whole session fits in your usual window. Otherwise it is marked indoor. Decided up to 7 days ahead. Limits are in `config.toml` (your own values go in `config.local.toml`); while travelling use `./wp location "Miami"`.
@@ -101,15 +131,64 @@ hard work ([Filipas 2022](https://pubmed.ncbi.nlm.nih.gov/34792817/), in well-tr
 ([Llanos-Lagos 2024](https://link.springer.com/article/10.1007/s40279-023-01978-y)), and long runs and volume
 ([Fokkema 2020](https://pubmed.ncbi.nlm.nih.gov/32421886/), an association, not proof). The recovery days after a race are common coaching practice; no good study was found.
 
-## Data limits
+## Apple Health
 
-- Intervals.icu withholds Strava-sourced activity details from its API. Weekly totals and daily load still come through.
-- Gym sessions and some sports arrive without a load. `refresh` points them out.
-- Apple Health cannot be read from Linux. An iPhone app has to send it to Intervals.icu, where this reads HRV, resting HR and VO2 max.
-- Wahoo sends Intervals.icu workouts only, and [its API](https://cloud-api.wahooligan.com/) has no HRV, resting HR or readiness.
-- Weather comes from Open-Meteo, which receives only the approximate location.
+Intervals.icu gets no sleep or HRV from some watches, and only an iPhone can read its Health data. So a Shortcut on the phone sends it: each athlete makes a key
+under Settings, Apple Health, and follows the steps there. No developer account or extra app is needed.
 
-## Web app
+- `workout_planner/shortcut.py` builds the finished Shortcut, offered as a download there. A Mac signs it once (`shortcuts sign`); it asks for the key when it is added,
+  so the file holds no secret. Used as the home screen icon it opens the planner and sends the data each time. iOS cannot start a Shortcut when a pinned web page opens.
+- The Shortcut posts one text to `/apple-health` with the key as a bearer token. The key can only add Health data; the planner stores a digest of it.
+- The text has a heading per kind (`hrv`), then its start dates, then its values, one per line; `sleep` has end dates in between. `workout_planner/health.py` turns
+  that into one row a day in the athlete's `health` column, in the same Parquet file as everything else.
+- Sleep counts for the day you wake up. HRV counts only while asleep, if there is sleep data. Where Intervals.icu has HRV or resting heart rate itself, that wins.
+- Steps, active energy and exercise need a filter on the watch as Source, or Shortcuts counts the watch and the iPhone both. The file cannot set it, as the name differs per person.
+- It works on the home network. Through a public name protected by Cloudflare Access the Shortcut cannot sign in; missed days arrive with the next run.
+
+## Terminal
+
+The web app and `./wp` do the same things to the same data.
+
+### Every day
+
+| Command | Effect |
+|---|---|
+| `./wp today` | Weather, today's plan, and everything you could do instead |
+| `./wp swap today long-run --miles 9` | Do something else |
+| `./wp swap tomorrow easy-ride --minutes 90 --indoor` | A trainer ride during meetings |
+| `./wp swap today original` | Undo |
+| `./wp fatigue-test sat` | Add the 3 min submaximal fatigue test to that day's run or ride (`--off` removes it) |
+| `./wp swap sat ftp-test-20` | Test your FTP; also `ftp-test-ramp`, and `threshold-test-run` for pace and heart rate |
+| `./wp switch fri sat` | Exchange two whole days |
+| `./wp move sat sun --slot run` / `./wp skip fri` / `./wp add sun mobility` | Move, drop or add one session |
+| `./wp feel tired` / `./wp feel tired --evening` | Morning and evening check-in: fresh, normal, tired or exhausted |
+| `./wp rest-day wed` / `./wp train-anyway wed` | Clear a whole day / undo a rest day |
+| `./wp check` / `./wp as-planned today` | Check the plan against your recovery, as after a sync / undo a harder session |
+| `./wp refresh` | Re-plan the rest of the week from recorded load |
+
+The fatigue test uses the duration and target set in Intervals.icu (Settings, sport, Submaximal Fatigue Test). It shows whether you are
+fitter or tired; only the FTP and threshold tests are meant for resetting zones.
+
+### Every week
+
+`./wp next` reviews this week and generates the following one from the annual plan, limited by your last four weeks of load.
+
+### Other sport, illness, gym
+
+| Command | Effect |
+|---|---|
+| `./wp log squash 60 8` | Unplanned session: minutes, then RPE 1-10. Add `--tracked` if Intervals.icu already shows a load |
+| `./wp sick [--fever] [--date mon]` | Rest now. `./wp well` when symptoms are gone |
+| `./wp sick --date 2027-01-04 --until 2027-01-08` | Record an illness that is over |
+| `./wp gym` | Fill in today's gym session: `135x8 135x7 @8`, bodyweight `bwx6` |
+| `./wp lift bench 135x8 135x8` | Log one exercise |
+| `./wp start-over` | Delete all upcoming planned workouts and generate this week again |
+| `./wp unlog today` | Remove that day's gym and sport logs |
+| `./wp lifts` / `./wp blocks` | Current weights / how the gym work changes through the plan |
+
+`./wp status`, `./wp plan --details` and `./wp evaluate` show fitness, the schedule, and weekly targets against planned volume.
+
+## Running the server
 
 `./deploy/install.sh` installs the `workout-planner` systemd service, which starts at boot and restarts after a crash. Run it again after
 changing the code, `config.toml`, `config.local.toml` or `.env`: the service uses its own copy in `/opt/workout-planner` and keeps its data in `/var/lib/workout-planner`.
@@ -140,19 +219,13 @@ It runs as the user `workout-planner`, which cannot read home folders or `/mnt`,
   Its settings follow `deploy/tunnel.example.yml`, installed as `/etc/cloudflared/workout-planner.yml`; its key is `/etc/cloudflared/workout-planner.json`, readable by root only. Never commit either.
   To close the door: `sudo systemctl disable --now workout-planner-tunnel`. The home address keeps working.
 
-## Apple Health
+## Data limits
 
-Intervals.icu gets no sleep or HRV from some watches, and only an iPhone can read its Health data. So a Shortcut on the phone sends it: each athlete makes a key
-under Settings, Apple Health, and follows the steps there. No developer account or extra app is needed.
-
-- `workout_planner/shortcut.py` builds the finished Shortcut, offered as a download there. A Mac signs it once (`shortcuts sign`); it asks for the key when it is added,
-  so the file holds no secret. Used as the home screen icon it opens the planner and sends the data each time. iOS cannot start a Shortcut when a pinned web page opens.
-- The Shortcut posts one text to `/apple-health` with the key as a bearer token. The key can only add Health data; the planner stores a digest of it.
-- The text has a heading per kind (`hrv`), then its start dates, then its values, one per line; `sleep` has end dates in between. `workout_planner/health.py` turns
-  that into one row a day in the athlete's `health` column, in the same Parquet file as everything else.
-- Sleep counts for the day you wake up. HRV counts only while asleep, if there is sleep data. Where Intervals.icu has HRV or resting heart rate itself, that wins.
-- Steps, active energy and exercise need a filter on the watch as Source, or Shortcuts counts the watch and the iPhone both. The file cannot set it, as the name differs per person.
-- It works on the home network. Through a public name protected by Cloudflare Access the Shortcut cannot sign in; missed days arrive with the next run.
+- Intervals.icu withholds Strava-sourced activity details from its API. Weekly totals and daily load still come through.
+- Gym sessions and some sports arrive without a load. `refresh` points them out.
+- Apple Health cannot be read from Linux or from a web page; the Shortcut above sends it. What Intervals.icu has itself is used first.
+- Wahoo sends Intervals.icu workouts only, and [its API](https://cloud-api.wahooligan.com/) has no HRV, resting HR or readiness.
+- Weather comes from Open-Meteo, which receives only the approximate location.
 
 ## Data
 
@@ -167,5 +240,8 @@ To remove an athlete, with the service stopped, delete their file in `/var/lib/w
 
 Everything passed around or stored is a Pydantic model in `workout_planner/models.py`, on three bases: `Frozen` (cannot change), `Record` (edited in place, each
 change checked) and `Remote` (from Intervals.icu; unknown fields ignored). The Parquet columns are derived from `State`, so a new field there is all it takes.
+
+Where things are: `planner.py` builds the season, `library.py` the workouts, `strength.py` the gym; `app.py` applies changes, illness, fatigue and recovery in order; `sync.py` writes the
+calendar; `dashboard.py` scores and `today.py` draws the Today tab; `service.py` is the API and `page.py` the other tabs.
 
 Tests: `.venv/bin/python -m pip install -e '.[web,dev]'`, then `.venv/bin/python -m pytest -q`.

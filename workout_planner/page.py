@@ -6,7 +6,7 @@ from fastapi import Request
 from nicegui import app, run, ui
 
 from . import actions as do
-from . import health, recovery, service, shortcut, weather
+from . import health, service, shortcut, today, weather
 from .config import load_config
 from .models import Draft, DraftSet, SignUp
 
@@ -155,34 +155,35 @@ class Page:
         self.origin = origin
         self.athlete = athlete           # fixed for the life of the page, whoever signs in on this browser next
         self.v, self.mark, self.busy = None, None, False
+        self.span = 60                   # days in the trend chart
 
     # ---------- talking to the planner ----------
 
-    async def load(self):
+    async def load(self, fresh=False):
         try:
             self.mark = service.stamp(self.athlete)
-            self.v = await run.io_bound(service.view, self.athlete)
+            self.v = await run.io_bound(service.view, self.athlete, *[-1] * fresh)         # -1: whatever its age, not the kept copy
         except Exception as e:
             self.body.clear()
             with self.body:
                 ui.label("Could not load your plan.").classes("text-lg")
                 ui.label(str(e)).classes("muted")
-                ui.button("Try again", on_click=self.load)
+                ui.button("Try again", on_click=lambda: self.load())
             return
         self.draw()
 
     async def watch(self):
-        """Pick up changes made in the terminal, a new day and, on the Plan tab, newly recorded activities."""
+        """Pick up changes made in the terminal, a new day and, on the Today and Plan tabs, newly recorded activities."""
         if not self.v or self.busy:
             return
         if service.stamp(self.athlete) != self.mark:
             return await self.load()
-        if self.tab == "Plan":
+        if self.tab in ("Today", "Plan"):
             try:
                 v = await run.io_bound(service.view, self.athlete)
             except Exception:
                 return                       # keep what is on screen; the next round tries again
-            if v != self.v and not self.busy and self.tab == "Plan":
+            if v != self.v and not self.busy and self.tab in ("Today", "Plan"):
                 self.v = v
                 self.draw()
 
@@ -249,8 +250,9 @@ class Page:
     # ---------- layout ----------
 
     def build(self):
-        ui.colors(primary="#1f6f5c")
-        ui.add_css(CSS)
+        ui.colors(primary="#138A6B")     # readable on the dark page and under white text
+        ui.add_css(CSS + today.CSS)
+        ui.dark_mode(True)
         with ui.header().classes("items-center justify-between py-2"):
             ui.label("Workout planner").classes("text-lg font-medium")
             with ui.row().classes("items-center gap-1"):
@@ -258,22 +260,22 @@ class Page:
                 ui.button(icon="logout", on_click=lambda: ui.navigate.to("/logout")).props('flat round color=white aria-label="Sign out"')
         self.bar = ui.linear_progress(show_value=False).props("indeterminate").classes("fixed top-0 left-0 z-top")
         self.bar.set_visibility(False)
-        with ui.tabs().props("no-caps").classes("w-full") as tabs:
-            for name, icon in (("Plan", "event"), ("Calendar", "calendar_month"), ("Gym", "fitness_center"), ("Log", "edit_note"), ("Season", "timeline"), ("Settings", "tune")):
+        with ui.tabs().props("no-caps").classes("w-full") as self.tabs:
+            for name, icon in (("Today", "speed"), ("Plan", "event"), ("Calendar", "calendar_month"), ("Gym", "fitness_center"), ("Log", "edit_note"), ("Season", "timeline"), ("Settings", "tune")):
                 tid(ui.tab(name, icon=icon), "tab-" + name.lower())
         self.host = ui.element("div")        # dialogs live here, so a redraw does not remove them
         self.body = ui.element("div").classes("page")
         with self.body, ui.row().classes("items-center"):
             ui.spinner()
             ui.label("Loading your plan")
-        self.tab = "Plan"
+        self.tab = "Today"
 
         async def changed(e):
             self.tab = e.value
             if self.v:
                 self.draw()
-        tabs.on_value_change(changed)
-        tabs.set_value("Plan")
+        self.tabs.on_value_change(changed)
+        self.tabs.set_value("Today")
         ui.timer(0.1, self.load, once=True)
         ui.timer(30, self.watch)
 
@@ -281,6 +283,16 @@ class Page:
         self.body.clear()
         with self.body:
             getattr(self, "draw_" + self.tab.lower())()
+
+    async def reload(self):
+        self.bar.set_visibility(True)
+        await self.load(fresh=True)
+        self.bar.set_visibility(False)
+
+    def draw_today(self):
+        if not self.v.signed_up:
+            return self.draw_plan()          # the set-up form
+        today.draw(self)
 
     # ---------- plan ----------
 
@@ -309,10 +321,6 @@ class Page:
             tid(ui.label("Nothing is on your Intervals.icu calendar yet. Look it over, then press Upload.").classes("mb-2 font-medium"), "not-uploaded")
         if any(not s.end for s in v.sick):
             ui.label("You are marked as ill. Mark yourself well on the Log tab when symptoms are gone.").classes("mb-2 text-negative")
-        with ui.row().classes("w-full items-center gap-x-3 gap-y-1 mb-3"):
-            ui.label("How do you feel today?")
-            tid(ui.toggle({k: k.capitalize() for k in recovery.FEEL}, value=v.feel, on_change=lambda e: self.do(do.feel, e.value)).props("no-caps dense"), "feel")
-            ui.label("Signs of fatigue: " + ", ".join(v.signals) if v.signals else "No signs of fatigue in your data").classes("muted")
         if v.health_key or v.health:
             with tid(ui.row().classes("w-full items-center gap-x-3 gap-y-1 mb-3"), "health"):
                 ui.label(slept(v)).classes("muted")
@@ -385,6 +393,10 @@ class Page:
                     facts += ["logged"] if s.logged else []
                     if facts and not rest:
                         ui.label(("Planned: " if s.done else "") + ", ".join(facts)).classes("muted")
+                    if s.harder:
+                        with ui.row().classes("items-center gap-1"):
+                            ui.label(f"Made harder: {s.harder}").classes("muted")
+                            tid(ui.button("Keep as planned", on_click=lambda: self.do(do.as_planned, s.day)).props("flat dense no-caps"), f"as-planned-{s.day}")
                     if s.done:
                         self.draw_done(s.done)
                 if not s.done and (s.day >= self.v.today or not s.logged):
@@ -911,7 +923,9 @@ class Page:
                                   avoid=[k for k, x in avoid.items() if x.value], injuries=injuries.value or "", **more)
             except do.Refused as e:
                 return ui.notify(str(e), type="warning", multi_line=True, timeout=7000)
-            await self.do(do.settings, form)
+            new = not v.signed_up
+            if await self.do(do.settings, form) and new:
+                self.tabs.set_value("Plan")      # to look it over and upload it
         tid(ui.button("Save" if v.signed_up else "Create my plan", icon="save", on_click=save).classes("mt-3"), "set-go")
         if v.signed_up:
             self.draw_health()

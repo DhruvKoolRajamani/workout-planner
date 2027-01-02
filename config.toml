@@ -32,6 +32,7 @@ form_rest = -30                 # both points
 load_tolerance = 1.05           # projected week may exceed plan by 5% before trimming
 hrv_drop = 0.85                 # 3-day mean vs 28-day mean
 rhr_rise = 5                    # bpm, 3-day mean above 28-day mean
+max_step_ups = 2                # sessions made harder in 7 days because you are recovered
 
 [location]                      # change while travelling with: wp location "Miami"
 name = "New York, NY"

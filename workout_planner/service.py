@@ -6,6 +6,7 @@ import hmac
 import html
 import json
 import secrets
+import threading
 import time
 from hashlib import sha256
 from typing import Annotated, Any
@@ -80,6 +81,33 @@ def view(athlete, max_age=300):
     if not kept or kept.mark != mark or now - kept.at > max_age:
         kept = _cache[athlete] = Kept(data=read(athlete, do.view), mark=mark, at=now)
     return kept.data
+
+
+# ---------- after a sync ----------
+
+SETTLE = 20                                     # seconds of quiet: the phone sends its data in several parts
+_waiting = {}
+
+
+def check_soon(athlete):
+    """Look at the plan once the phone is done sending."""
+    if old := _waiting.pop(athlete, None):
+        old.cancel()
+    _waiting[athlete] = t = threading.Timer(SETTLE, check_now, (athlete,))
+    t.daemon = True
+    t.start()
+
+
+def check_now(athlete):
+    try:
+        perform(athlete, do.check_plan)
+    except do.Refused:
+        pass                                    # no plan yet
+    except Exception as e:
+        with locked(athlete):
+            s = state.load(athlete)
+            do.note_check(s, athlete_config(s.settings), f"Could not check the plan: {e}")
+            state.save(athlete, s)
 
 
 # ---------- credentials ----------
@@ -282,6 +310,7 @@ class Sick(Frozen):
 
 class Feeling(Frozen):
     how: Feel
+    evening: bool = False
 
 
 class Day(Frozen):
@@ -355,6 +384,14 @@ def add_api(app):
     @api("post", "/train-anyway")
     def train_anyway(b: Day, who: Me):
         return act(who, do.train_anyway, b)
+
+    @api("post", "/check")
+    def check(who: Me):
+        return act(who, do.check_plan)
+
+    @api("post", "/as-planned")
+    def as_planned(b: Day, who: Me):
+        return act(who, do.as_planned, b)
 
     @api("post", "/refresh")
     def refresh(who: Me):
@@ -438,6 +475,8 @@ def add_health(app, most=2_000_000):
             if not isinstance(text, str):
                 return PlainTextResponse("Not saved. The request needs one text field called data.", 422)
         message, saved = await run_in_threadpool(health.receive, request.scope["athlete"], text)
+        if saved:
+            check_soon(request.scope["athlete"])
         return PlainTextResponse(message, 200 if saved else 422)
 
 
