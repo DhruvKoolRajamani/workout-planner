@@ -35,6 +35,8 @@ week now, hours, gym sessions, recent lifts, injuries, and which day is for what
 | `./wp swap sat ftp-test-20` | Test your FTP; also `ftp-test-ramp`, and `threshold-test-run` for pace and heart rate |
 | `./wp switch fri sat` | Exchange two whole days |
 | `./wp move sat sun --slot run` / `./wp skip fri` / `./wp add sun mobility` | Move, drop or add one session |
+| `./wp feel tired` | Daily check-in: fresh, normal, tired or exhausted |
+| `./wp rest-day wed` / `./wp train-anyway wed` | Clear a whole day / undo a rest day |
 | `./wp refresh` | Re-plan the rest of the week from recorded load |
 
 The fatigue test uses the duration and target set in Intervals.icu (Settings, sport, Submaximal Fatigue Test). It shows whether you are
@@ -65,6 +67,10 @@ fitter or tired; only the FTP and threshold tests are meant for resetting zones.
 - **Growth limit:** a week may exceed the 4-week average by 20% in total and 25% in running.
 - **Illness:** full rest, then easy-only for as long as you were ill (2-10 days, plus 3 with fever).
 - **Hard days:** at most two hard sessions a week besides the long run, never two hard runs in a row.
+- **Rest:** one weekday a week holds nothing at all. Another day becomes a full rest day when two points add up: form at -20% of fitness (1) or
+  -30% (2), feeling tired (1) or exhausted (2), an effort of 8/10 or more in the last two days (1), HRV or resting heart rate well off your usual (1
+  each); feeling fresh takes one off. It is today, or tomorrow if you already trained. Its sessions trade places with the week's rest day if that is
+  still ahead and they fit there, else they are left out. Days you picked yourself stay unless you feel exhausted. It is never automatic twice in a row.
 - **Your picks** (marked `*`) are not trimmed to fit the week; other sessions are.
 - **Your calendar edits win:** events you change or delete in Intervals.icu are left alone.
 - **Weather:** a run goes outdoors at 0-25 C when sunny, a ride at 16-35 C when dry, if the whole session fits in your usual window. Otherwise it is marked indoor. Decided up to 7 days ahead. Limits are in `config.toml` (your own values go in `config.local.toml`); while travelling use `./wp location "Miami"`.
@@ -100,6 +106,7 @@ hard work ([Filipas 2022](https://pubmed.ncbi.nlm.nih.gov/34792817/), in well-tr
 - Intervals.icu withholds Strava-sourced activity details from its API. Weekly totals and daily load still come through.
 - Gym sessions and some sports arrive without a load. `refresh` points them out.
 - Apple Health cannot be read from Linux. An iPhone app has to send it to Intervals.icu, where this reads HRV, resting HR and VO2 max.
+- Wahoo sends Intervals.icu workouts only, and [its API](https://cloud-api.wahooligan.com/) has no HRV, resting HR or readiness.
 - Weather comes from Open-Meteo, which receives only the approximate location.
 
 ## Web app
@@ -132,6 +139,19 @@ It runs as the user `workout-planner`, which cannot read home folders or `/mnt`,
   tunnel refuses whatever did not pass it. To let someone else in, add their email there and their athlete ID to `WP_ATHLETES`.
   Its settings follow `deploy/tunnel.example.yml`, installed as `/etc/cloudflared/workout-planner.yml`; its key is `/etc/cloudflared/workout-planner.json`, readable by root only. Never commit either.
   To close the door: `sudo systemctl disable --now workout-planner-tunnel`. The home address keeps working.
+
+## Apple Health
+
+Intervals.icu gets no sleep or HRV from some watches, and only an iPhone can read its Health data. So a Shortcut on the phone sends it: each athlete makes a key
+under Settings, Apple Health, and follows the steps there. No developer account or extra app is needed.
+
+- `workout_planner/shortcut.py` builds the finished Shortcut, offered as a download there. A Mac signs it once (`shortcuts sign`); it asks for the key when it is added,
+  so the file holds no secret. Used as the home screen icon it opens the planner and sends the data each time. iOS cannot start a Shortcut when a pinned web page opens.
+- The Shortcut posts one text to `/apple-health` with the key as a bearer token. The key can only add Health data; the planner stores a digest of it.
+- The text has a heading per kind (`hrv`), then its start dates, then its values, one per line; `sleep` has end dates in between. `workout_planner/health.py` turns
+  that into one row a day in the athlete's `health` column, in the same Parquet file as everything else.
+- Sleep counts for the day you wake up. HRV counts only while asleep, if there is sleep data. Where Intervals.icu has HRV or resting heart rate itself, that wins.
+- It works on the home network. Through a public name protected by Cloudflare Access the Shortcut cannot sign in; missed days arrive with the next run.
 
 ## Data
 

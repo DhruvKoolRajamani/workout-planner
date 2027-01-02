@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hmac
 import html
+import json
 import secrets
 import time
 from hashlib import sha256
@@ -12,18 +13,18 @@ from urllib.parse import parse_qs
 
 import uvicorn
 from fastapi import Depends, FastAPI, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.security import HTTPBasic
 from pydantic import Field
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.sessions import SessionMiddleware
 
 from . import actions as do
-from . import signin, state, tls
+from . import health, shortcut, signin, state, tls
 from .app import App
 from .client import Intervals
 from .config import ROOT, athlete_config, athlete_today, credentials, load_config, login, read_env
-from .models import Entry, Frozen, GymDay, SignInAttempt, SignUp
+from .models import Entry, Feel, Frozen, GymDay, SignInAttempt, SignUp
 from .state import locked
 
 
@@ -149,7 +150,7 @@ HEADERS = [(b"x-frame-options", b"DENY"), (b"content-security-policy", b"frame-a
 
 
 class Gate:
-    """Pages need the sign-in cookie, /api the athlete ID and API key. Covers websockets too."""
+    """Pages need the sign-in cookie, /api the athlete ID and API key, /apple-health the phone's own key. Covers websockets too."""
 
     OPEN = ("/login", "/oauth/start", "/oauth/callback", "/healthz", "/privacy", "/favicon.ico")
 
@@ -166,7 +167,15 @@ class Gate:
                 message = {**message, "headers": [*message.get("headers", ()), *HEADERS]}
             await plain(message)
         path = scope["path"]
-        if path.startswith("/api/"):
+        if path == "/apple-health":
+            if self.attempts.blocked(address(scope)):
+                return await PlainTextResponse(WAIT, 429)(scope, receive, send)
+            scope["athlete"] = ok = health.whose(dict(scope["headers"]).get(b"authorization", b"").decode("latin-1"))
+            if not ok:
+                self.attempts.failed(address(scope))
+            ok = ok and self.env.welcomes(ok)
+            refuse = PlainTextResponse("The planner does not know this key. Make a new one under Settings.", 401)
+        elif path.startswith("/api/"):
             auth = dict(scope["headers"]).get(b"authorization", b"").decode("latin-1")
             if self.attempts.blocked(address(scope)):
                 return await JSONResponse({"detail": WAIT}, 429)(scope, receive, send)
@@ -208,7 +217,7 @@ PRIVACY = HEAD.replace("place-items:center", "justify-items:center").replace("<t
 <div>This is a personal planner on a computer at home, for the people of that home network. Each of them signs in with their own Intervals.icu account and sees only their own data. Whoever runs the computer can technically read what is stored on it.</div>
 <div><b>What it reads from Intervals.icu:</b> activities, wellness, calendar and sport settings, to plan training.
 <b>What it writes:</b> planned workouts on the calendar.</div>
-<div><b>What it keeps:</b> the plan, gym and sport logs, any illness dates entered, and the key or token for Intervals.icu.
+<div><b>What it keeps:</b> the plan, gym and sport logs, any illness dates entered, the Apple Health data your iPhone sends if you set that up (daily sleep, heart, body and activity figures), and the key or token for Intervals.icu.
 Copies of data read from Intervals.icu may be kept there too. All of it stays on that computer until its owner deletes it.</div>
 <div><b>What it sends elsewhere:</b> the training location, or what you type in the city field, to Open-Meteo for the weather forecast. Nothing is sold, used for advertising or shared with anyone else.</div>
 <div><b>Cookies:</b> one, to stay signed in.</div>
@@ -271,6 +280,14 @@ class Sick(Frozen):
     note: str = ""
 
 
+class Feeling(Frozen):
+    how: Feel
+
+
+class Day(Frozen):
+    day: str
+
+
 class Place(Frozen):
     place: str
 
@@ -326,6 +343,18 @@ def add_api(app):
     @api("post", "/switch")
     def switch(b: Switch, who: Me):
         return act(who, do.switch, b)
+
+    @api("post", "/feel")
+    def feel(b: Feeling, who: Me):
+        return act(who, do.feel, b)
+
+    @api("post", "/rest-day")
+    def rest_day(b: Day, who: Me):
+        return act(who, do.rest_day, b)
+
+    @api("post", "/train-anyway")
+    def train_anyway(b: Day, who: Me):
+        return act(who, do.train_anyway, b)
 
     @api("post", "/refresh")
     def refresh(who: Me):
@@ -392,6 +421,35 @@ def screen(page, problem="", status=200):
     return HTMLResponse(page.replace("%s", f"<p role='alert'>{html.escape(problem)}</p>" if problem else ""), status)
 
 
+def add_health(app, most=2_000_000):
+    @app.post("/apple-health", include_in_schema=False)
+    async def apple_health(request: Request):
+        body = b""
+        async for part in request.stream():
+            body += part
+            if len(body) > most:
+                return PlainTextResponse("Not saved. That is too much at once; ask for fewer days.", 413)
+        text = body.decode("utf-8", "replace")
+        if text.lstrip().startswith("{"):
+            try:
+                text = json.loads(text)["data"]
+            except (ValueError, KeyError):
+                text = None
+            if not isinstance(text, str):
+                return PlainTextResponse("Not saved. The request needs one text field called data.", 422)
+        message, saved = await run_in_threadpool(health.receive, request.scope["athlete"], text)
+        return PlainTextResponse(message, 200 if saved else 422)
+
+
+def add_shortcut(app):
+    @app.get("/planner-health.shortcut", include_in_schema=False)
+    def planner_health(request: Request):
+        web, origin = load_config().web, str(request.base_url)
+        page = f"https://{web.public}/" if web.public else health.address(web, origin).removesuffix("apple-health")
+        return Response(shortcut.file(health.address(web, origin), page), media_type="application/octet-stream",
+                        headers={"content-disposition": 'attachment; filename="planner-health-unsigned.shortcut"'})
+
+
 def add_login(app, env, attempts):
     oauth = with_intervals(env)
     form = LOGIN.replace("%o", INTERVALS if oauth else "")
@@ -449,6 +507,8 @@ def create(env, secure=False):
     app = FastAPI(title="Workout planner", description="Every route under /api needs HTTP Basic sign-in: athlete ID and Intervals.icu API key."
                   " Sign in on the web page once first.")
     add_api(app)
+    add_health(app)
+    add_shortcut(app)
 
     attempts = app.state.attempts = Attempts()
     add_login(app, env, attempts)

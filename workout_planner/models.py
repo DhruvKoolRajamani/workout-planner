@@ -10,6 +10,7 @@ from typing import Annotated, Literal, TypeVar
 from pydantic import BaseModel, BeforeValidator, Field, WrapSerializer, model_validator
 
 GymDay = Literal["push", "pull", "legs"]
+Feel = Literal["fresh", "normal", "tired", "exhausted"]
 Stage = Literal["volume", "strength", "heavy", "maintain", "recovery", "taper"]
 Avoid = Literal["runs", "fast-runs", "heavy-legs"]
 Goal = Literal["fitness", "5k", "10k", "half", "marathon", "ride"]
@@ -72,7 +73,8 @@ class Days(Frozen):
 class Guardrails(Frozen):
     max_total_step: Num
     max_run_step: Num
-    form_floor: Num
+    form_tired: Num
+    form_rest: Num
     load_tolerance: Num
     hrv_drop: Num
     rhr_rise: Num
@@ -218,6 +220,32 @@ class Illness(Frozen):
     note: str = ""
 
 
+class RestDay(Frozen):
+    """A day cleared for recovery, and where its sessions went."""
+    why: str
+    moved: Keyed[Date] = {}
+    dropped: list[str] = []
+    about: str = ""
+    off: bool = False                           # the athlete chose to train anyway
+
+
+class GymLoad(Frozen):
+    """One finished gym session, by how hard it was instead of by heart rate alone."""
+    day: Date
+    id: str | None                              # the recording, if there is one
+    kind: str | None                            # push, pull or legs
+    recorded: Num                               # what Intervals.icu counts
+    load: Num
+    rated: bool
+
+
+class Signal(Frozen):
+    """One sign of fatigue. Two points make a rest day."""
+    points: int
+    text: str
+    alone: bool = False                         # enough by itself to ease a hard session
+
+
 class Fingerprint(Frozen):
     """The parts of a calendar event that show whether somebody edited it."""
     day: str
@@ -231,6 +259,33 @@ class Pushed(Frozen):
     stored: Fingerprint                         # as the server returned it
 
 
+class HealthKind(Frozen):
+    how: Literal["mean", "sum", "last"]         # how a day's samples become one number
+    low: Num
+    high: Num
+
+
+class HealthDay(Frozen, extra="ignore"):           # a stored file may still have a kind that was dropped
+    """One day from Apple Health. Sleep in minutes; weight in the phone's own unit."""
+    sleep: Num | None = None
+    deep: Num | None = None
+    rem: Num | None = None
+    core: Num | None = None
+    awake: Num | None = None
+    hrv: Num | None = None
+    resting_hr: Num | None = None
+    walking_hr: Num | None = None
+    respiration: Num | None = None
+    oxygen: Num | None = None
+    wrist_temp: Num | None = None
+    vo2max: Num | None = None
+    weight: Num | None = None
+    steps: Num | None = None
+    active_energy: Num | None = None
+    exercise: Num | None = None
+    daylight: Num | None = None
+
+
 class State(Record):
     approved: bool = False
     until: Date | None = None
@@ -242,8 +297,14 @@ class State(Record):
     impromptu: list[ExtraSport] = []
     lifts: list[LiftLog] = []
     sick: list[Illness] = []
+    feel: Keyed[Feel] = {}                      # the daily check-in
+    rests: Keyed[RestDay] = {}
     pushed: Keyed[Pushed] = {}
     linked: Keyed[Date] = {}                    # planned gym sessions moved to the day their results were logged: where they were
+    health: Keyed[HealthDay] = {}
+    health_key: str | None = None               # digest of the key on the athlete's phone
+    health_at: str | None = None                # when it last sent something
+    health_problems: Keyed[str] = {}            # {kind: what was wrong with it last time}
     tests: list[str] = []                       # sessions the athlete added a fatigue test to
 
 
@@ -462,6 +523,7 @@ class RawActivity(Remote):
     moving_time: Num | None = None
     icu_training_load: Num | None = None
     average_heartrate: Num | None = None
+    icu_rpe: Num | None = None                  # 1 to 10
     icu_average_watts: Num | None = None
     paired_event_id: int | str | None = None
 
@@ -632,6 +694,15 @@ class View(Frozen):
     sessions: list[Card]
     unplanned: list[Activity]
     notes: list[str]
+    rests: dict[Date, RestDay]
+    forecast: dict[Date, int]                   # form going into the coming days, % of fitness, gym included
+    feel: Feel | None
+    signals: list[str]
+    health_day: Date | None
+    health: HealthDay | None                    # the last night
+    health_at: str | None
+    health_problems: dict[str, str]
+    health_key: bool                            # may a phone send Apple Health data?
     stage: Stage
     stage_about: str
     impromptu: list[ExtraSport]

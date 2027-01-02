@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from . import library as lib
-from . import planner, state as st, weather
+from . import health, planner, recovery, state as st, weather
 from .adapt import _monday, adapt, apply_sickness, cap_growth, spacing
 from .client import Intervals
 from .config import athlete_config, athlete_today, credentials, default_athlete
@@ -61,8 +61,11 @@ class App:
         self.start = plan.publish_from or self.today
         self.until = self.state.until or _monday(self.today) + timedelta(13)
         self.events = self.client.events(self.start - timedelta(7), max(self.start + timedelta(300), self.today + timedelta(120)))
-        self.wellness = self.client.wellness(min(self.start, self.today) - timedelta(40), self.today)
-        self.activities = self.client.activities(min(self.start, _monday(self.today)), self.today)
+        self.wellness = health.fill(self.client.wellness(min(self.start, self.today) - timedelta(40), self.today), self.state.health)
+        recent = self.client.activities(min(self.start, self.today - timedelta(42)), self.today)
+        first = min(self.start, _monday(self.today), self.today - timedelta(1))
+        self.activities = [a for a in recent if a.start_date_local[:10] >= str(first)]
+        self.gym = recovery.gym_loads(recent, [x for x in self.state.lifts if x.date >= self.today - timedelta(42)])
         sports = self.client.sport_settings()
         run = next((s for s in sports if "Run" in s.types), SportSettings(types=[]))
         self.can_run = bool(run.threshold_pace)
@@ -81,11 +84,60 @@ class App:
         self.plan_season()
         place = self.state.location or self.cfg.location.model_copy(update={"tz": self.cfg.athlete.timezone})
         self.place, self.now = place, datetime.now(ZoneInfo(place.tz))
+        self.decide_rest()
         try:
             self.weather = weather.forecast(place.lat, place.lon, place.tz)
         except Exception as e:       # weather is a refinement; the plan must work without it
             print(f"weather unavailable ({type(e).__name__}); indoor/outdoor left open")
             self.weather = {}
+
+    def decide_rest(self):
+        """Make today a full rest day if it is due, or tomorrow once today's training is done. A decision stays until you change it."""
+        self.signals, self.tired, self.rest_note, state, today = [], None, None, self.state, self.today
+        if any(not x.end or x.end >= today for x in state.sick):
+            return
+        active = lambda d: bool(self.actual.get(d) or any(a.start_date_local[:10] == str(d) for a in self.activities)
+                                or any(x.date == d for x in (*state.lifts, *state.impromptu)))
+        trained, yesterday = active(today), today - timedelta(1)
+        efforts = [a.icu_rpe for a in self.activities if a.icu_rpe and a.start_date_local[:10] in (str(today), str(yesterday))]
+        efforts += [x.rpe for x in state.impromptu if x.date in (today, yesterday)]
+        feel = state.feel.get(str(today))
+        found = recovery.signals(self.wellness, today, self.cfg.guardrails, feel, efforts, self.actual.get(today, 0) if trained else None,
+                                 recovery.unseen(self.gym, state.impromptu), recovery.steady(self.gym, len(self.cfg.gym)))
+        self.signals = [s.text for s in found if s.points > 0]
+        day, points = today + timedelta(trained), recovery.score(found)
+        if str(day) in state.rests or day > self.until:
+            return
+        if points >= 2:
+            sessions = self.chosen()
+            here = [s for s in sessions if s.day == day and s.workout.sport != "Rest"]
+            picked = [s.workout.name for s in here if s.chosen or s.key in state.moves]
+            rested = not trained and not active(yesterday)
+            if here and feel == "exhausted" or here and not picked and not rested:
+                return self.rest(day, recovery.why(found), sessions)
+            if here and picked and not rested:
+                self.rest_note = f"{day}: a full rest day would suit you ({recovery.why(found)}), but you picked {', '.join(picked)}, so it stays"
+                return
+        if points >= 2 or points > 0 and any(s.alone for s in found):
+            self.tired = recovery.why(found)
+
+    def forecast(self, sessions):
+        """{day: form going into it in % of fitness}, if you do what is planned."""
+        now = recovery.fitness(self.wellness, self.today, None, recovery.unseen(self.gym, self.state.impromptu), recovery.steady(self.gym, len(self.cfg.gym)))
+        out, day = {}, self.today
+        while now and day < self.until:
+            load = sum(recovery.usual_gym(self.gym, s.workout.kind[4:]) if s.workout.kind.startswith("gym_") else s.workout.load
+                       for s in sessions if s.day == day)
+            if day == self.today:
+                more = recovery.unseen(self.gym, self.state.impromptu).get(day, 0) + self.actual.get(day, 0)
+                load = more or load
+            now, day = recovery.step(now, load), day + timedelta(1)
+            out[day] = round(recovery.percent(now))
+        return out
+
+    def rest(self, day, reason, sessions=None):
+        races = [r.day for r in planner.read_races(self.events, self.today)]
+        self.state.rests[str(day)] = recovery.clear(self.chosen() if sessions is None else sessions, day, reason, self.cfg.days.rest, self.until, races)
 
     def save(self):
         st.save(self.athlete, self.state)
@@ -141,6 +193,7 @@ class App:
                 s.day = day
             if c := self.state.choices.get(s.key) or extra.get(s.key):
                 s.workout, s.chosen = self.build(c, s.day), True
+        sessions = recovery.apply(sessions, self.state.rests)
         fast = {s.day - timedelta(1) for s in sessions if s.workout.hard and s.workout.sport == "Run"}
         for s in sessions:                       # no heavy deadlift the day before a hard run
             if s.chosen and s.workout.kind == "gym_pull" and s.day in fast:
@@ -153,7 +206,11 @@ class App:
         for s in base:
             baseline[_monday(s.day)] += s.workout.load
         first = _monday(self.start)
-        baseline[first] += sum(v for d, v in self.actual.items() if first <= d < self.start)
+        lifted = {}                              # planned gym has no load in the weekly budget, so what was recorded for it does not count either
+        for g in self.gym:
+            lifted[g.day] = lifted.get(g.day, 0) + g.recorded
+        actual = {d: max(0, v - lifted.get(d, 0)) for d, v in self.actual.items()}
+        baseline[first] += sum(v for d, v in actual.items() if first <= d < self.start)
         sessions = self.chosen(base)
         finished = []
         for s in sessions:
@@ -161,14 +218,15 @@ class App:
                 s.logged = True
                 s.workout.description += RESULTS + "\n".join(done)
                 finished.append((s, s.workout))
-        notes = list(self.growth_notes)
+        notes = [*self.growth_notes, *([self.rest_note] if self.rest_note else [])]
+        notes += [f"{d}: full rest day: {r.why}. {r.about}".strip() for d, r in self.state.rests.items() if not r.off and d >= str(self.today)]
         light = lambda s: lib.strength(s.workout.kind.removeprefix("gym_"), "recovery", self.book, s.day)
         planned = {s.key: s.workout for s in sessions}
         notes += apply_sickness(sessions, self.state.sick, self.today, self.speed, light)
         ill = {s.key for s in sessions if s.workout is not planned[s.key]}
         notes += spacing(sessions, self.today, self.actual, self.speed)   # after illness: a cancelled run needs no room
-        sessions, more = adapt(sessions, dict(baseline), self.today, self.actual, self.state.impromptu,
-                               self.wellness, self.cfg, self.speed)
+        sessions, more = adapt(sessions, dict(baseline), self.today, actual, self.state.impromptu,
+                               self.tired, self.cfg, self.speed)
         for s in sessions:           # last, so a session that was made easier keeps its test; not while ill
             if s.key in self.state.tests and s.key not in ill and lib.can_test(s.workout):
                 s.workout = lib.with_fatigue_test(s.workout, self.speed)

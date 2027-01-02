@@ -1,11 +1,13 @@
 """The web page. It shows actions.view() and calls the same actions as the CLI and the API."""
 from datetime import timedelta
+from urllib.parse import quote
 
 from fastapi import Request
 from nicegui import app, run, ui
 
 from . import actions as do
-from . import service, weather
+from . import health, recovery, service, shortcut, weather
+from .config import load_config
 from .models import Draft, DraftSet, SignUp
 
 ICON = {"Run": "directions_run", "Ride": "directions_bike", "WeightTraining": "fitness_center", "Workout": "self_improvement"}
@@ -18,6 +20,75 @@ SOURCE = {"plan": "Your Intervals.icu targets next to what this planner schedule
 WEEKDAYS = dict(enumerate(("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")))
 INDOORS = (*[k for k in SIZE if k != "mobility"], "vo2-run", "vo2-4x4", "vo2-5x3", "speed-30s", "hill-sprints", "tempo-run", "threshold-run", "threshold-long", "half-pace", "hills",
            "vo2-ride", "threshold-ride", "threshold-test-run", *do.FTP)
+SHORTCUT = shortcut.NAME
+# What to ask the Health app for: (heading, its name there, filter)
+RECENT, LAST = "Start Date is in the last 14 days", "no date filter; Sort by Start Date, Latest First; Limit 1"
+HEALTH = (("sleep", "Sleep", RECENT), ("hrv", "Heart Rate Variability", RECENT), ("resting_hr", "Resting Heart Rate", RECENT))
+MORE_HEALTH = (("respiration", "Respiratory Rate", RECENT), ("oxygen", "Blood Oxygen or Oxygen Saturation", RECENT), ("wrist_temp", "Wrist Temperature", RECENT),
+               ("steps", "Steps", RECENT + "; Group By Day"), ("active_energy", "Active Energy or Active Calories", RECENT + "; Group By Day"),
+               ("exercise", "Exercise Minutes or Exercise Time", RECENT + "; Group By Day"), ("daylight", "Time in Daylight", RECENT + "; Group By Day"),
+               ("walking_hr", "Walking Heart Rate Average", RECENT), ("vo2max", "Cardio Fitness or VO2 Max", LAST), ("weight", "Weight", LAST))
+READY = """
+The file below is the finished Shortcut. Apple only accepts it after a Mac has signed it, once. Put on the home screen, it opens the planner and sends your Health data each time.
+
+**1. On the Mac,** press **Download the Shortcut**, then run this in Terminal:
+
+```
+shortcuts sign --mode anyone --input ~/Downloads/planner-health-unsigned.shortcut --output ~/Desktop/"{name}.shortcut"
+```
+
+**2. Send it to the iPhone.** AirDrop *{name}* from the Desktop and open it in Shortcuts.
+
+**3. Answer two questions while adding it:** the planner page to open, and your key. Press **Create key** here on the phone first and copy it.
+
+**4. Prepare the iPhone.** In Settings, Apps, Shortcuts, Advanced, turn on **Allow Sharing Large Amounts of Data** (Settings, Shortcuts on older versions).
+
+**5. Run it once** on your home Wi-Fi with the phone unlocked. Allow each kind of Health data, and choose **Always Allow** for the planner's address.
+
+**6. Make it your planner icon.** In the Shortcut's menu choose **Add to Home Screen**, name it Workout Planner, and remove the old icon. The planner then opens in your browser, where you sign in once.
+
+The line above shows when data last arrived. If a kind says there are no samples although the Health app has some, open the Shortcut, tap the **Type** in its Find Health Samples and pick it from the list again: that sets the name your iOS version uses. Also check that Shortcuts may read it (Health, your picture, Apps, Shortcuts). Delete the part for a kind your Health app has no data for, as an empty one stops the rest.
+"""
+GUIDE = """
+**1. Make the Shortcut.** In the Shortcuts app press **+** and name it **{name}** (exactly, the Sync Health button looks for it).
+
+**2. Ask for the data.** Add the action **Find Health Samples** once for each of these, and set its filter to *{recent}*:
+
+{first}
+
+Rename each result (tap it, then Rename) to its heading, so you can tell them apart. Allow access when iOS asks.
+
+**3. Put it in one text.** Add a **Text** action and type the lines below. What is in [brackets] is not typed: insert that result as a variable, tap it, and choose the property. For each date also choose the date format **ISO 8601** with **Include Time** on.
+
+```
+sleep
+[sleep: Start Date]
+[sleep: End Date]
+[sleep: Value]
+hrv
+[hrv: Start Date]
+[hrv: Value]
+resting_hr
+[resting_hr: Start Date]
+[resting_hr: Value]
+```
+
+**4. Send it.** Add **Get Contents of URL** with the address `{url}`. Open its details and set:
+
+- Method: **POST**
+- Headers: add `Authorization` with the value `Bearer ` (and a space), followed by your key
+- Request Body: **JSON**, with one **Text** field named `data` that holds the Text from step 3
+
+**5. See the answer.** Add **Show Notification** with *Contents of URL*. Run it once while on your home Wi-Fi. It says what was saved, or which line it could not read.
+
+**6. Let it run by itself.** Shortcuts, Automation, **+**, **App**: pick an app you open every morning, **Is Opened**, **Run Immediately**, then this Shortcut. A fixed time works badly, as iOS hides Health data while the phone is locked.
+
+**More data, once that works.** Each of these is one more Find Health Samples and three more lines in the text (heading, Start Date, Value). Leave out what your Health app has no data for: an empty result can stop a Shortcut.
+
+{more}
+
+Each run sends the last 14 days again, so missed days fill themselves in.
+"""
 CSS = """
 .nicegui-content{padding:0;gap:0}
 .page{width:100%;max-width:1320px;margin:0 auto;padding:16px}
@@ -35,6 +106,8 @@ CSS = """
 .item{border-left:3px solid #8888;padding-left:6px;margin-top:4px}.item.done{border-color:var(--q-primary)}
 .when .far{display:none}
 @media(max-width:800px){.month{grid-template-columns:1fr}.cell{min-height:0;font-size:14px}.cell.empty,.cell.other,.weekday{display:none}.when .far{display:inline}}
+.nicegui-markdown{overflow-wrap:anywhere}.nicegui-markdown pre{white-space:pre-wrap}
+@media(min-width:801px){.phone{display:none}}
 @media(max-width:480px){.q-tab{padding:0 8px}}
 .count{width:62px}.count .q-field__control{padding:0 4px}.count input{text-align:center;-moz-appearance:textfield}
 .count input::-webkit-inner-spin-button{display:none}
@@ -56,12 +129,23 @@ def did(a):
     return "Done: " + ", ".join(facts) if facts else f"Recorded at {a.at}"
 
 
+def slept(v):
+    h = v.health
+    if not h:
+        return "No sleep from Apple Health for last night yet."
+    facts = [f"{h.sleep // 60:.0f} h {h.sleep % 60:.0f} min asleep"]
+    facts += [f"HRV {h.hrv:.0f} ms"] if h.hrv else []
+    facts += [f"resting HR {h.resting_hr:.0f}"] if h.resting_hr else []
+    return ("Last night: " if v.health_day == v.today else f"Night to {nice(v.health_day)}: ") + ", ".join(facts)
+
+
 def tid(e, name):
     return e.props(f'data-testid="{name}"')
 
 
 class Page:
-    def __init__(self, athlete):
+    def __init__(self, athlete, origin=""):
+        self.origin = origin
         self.athlete = athlete           # fixed for the life of the page, whoever signs in on this browser next
         self.v, self.mark, self.busy = None, None, False
 
@@ -218,6 +302,15 @@ class Page:
             tid(ui.label("Nothing is on your Intervals.icu calendar yet. Look it over, then press Upload.").classes("mb-2 font-medium"), "not-uploaded")
         if any(not s.end for s in v.sick):
             ui.label("You are marked as ill. Mark yourself well on the Log tab when symptoms are gone.").classes("mb-2 text-negative")
+        with ui.row().classes("w-full items-center gap-x-3 gap-y-1 mb-3"):
+            ui.label("How do you feel today?")
+            tid(ui.toggle({k: k.capitalize() for k in recovery.FEEL}, value=v.feel, on_change=lambda e: self.do(do.feel, e.value)).props("no-caps dense"), "feel")
+            ui.label("Signs of fatigue: " + ", ".join(v.signals) if v.signals else "No signs of fatigue in your data").classes("muted")
+        if v.health_key or v.health:
+            with tid(ui.row().classes("w-full items-center gap-x-3 gap-y-1 mb-3"), "health"):
+                ui.label(slept(v)).classes("muted")
+                if v.health_key:
+                    tid(ui.link("Sync Health", f"shortcuts://run-shortcut?name={quote(SHORTCUT)}").classes("phone"), "sync-health")
         if v.notes:
             with ui.expansion(f"{len(v.notes)} automatic adjustments", icon="tune").classes("w-full mb-2"):
                 for n in v.notes:
@@ -240,12 +333,24 @@ class Page:
                     ui.label(nice(day) + (" (today)" if day == v.today else "")).classes("font-medium")
                     if w:
                         ui.label(f"{w.low} to {w.high} °C, rain {w.rain}%").classes("muted")
+                    if day in v.forecast:
+                        tid(ui.label(f"Form going in {v.forecast[day]:+d}%").classes("muted"), f"form-{day}")
                     if v.actual.get(day):
                         ui.label(f"Recorded load {v.actual[day]:.0f}").classes("muted")
+                if v.today <= day and any(s.kind != "rest" and not s.done for s in sessions):
+                    tid(ui.button(icon="hotel", on_click=lambda: self.do(do.rest_day, day)).props(f'flat round aria-label="Make {nice(day)} a rest day"'), f"rest-{day}")
                 if v.today <= day:
                     tid(ui.button(icon="add", on_click=lambda: self.choose(day)).props(f'flat round aria-label="Add a session on {nice(day)}"'), f"add-{day}")
-            if not sessions and not extra:
-                ui.label("Nothing planned").classes("muted")
+            if r := v.rests.get(day):
+                with tid(ui.column().classes("session gap-1 mt-2"), f"restday-{day}"):
+                    with ui.row().classes("w-full items-center no-wrap gap-2"):
+                        ui.icon("hotel").classes("text-xl")
+                        ui.label("Full rest day").classes("grow")
+                        if day >= v.today:
+                            tid(ui.button("Train anyway", on_click=lambda: self.do(do.train_anyway, day)).props("flat dense no-caps"), f"train-{day}")
+                    ui.label(f"Why: {r.why}. {r.about}").classes("muted words")
+            elif not sessions and not extra:
+                ui.label("Full rest day" if day.weekday() == v.settings.days.rest else "Nothing planned").classes("muted")
             for s in sessions:
                 self.draw_session(s)
             for a in extra:
@@ -801,6 +906,48 @@ class Page:
                 return ui.notify(str(e), type="warning", multi_line=True, timeout=7000)
             await self.do(do.settings, form)
         tid(ui.button("Save" if v.signed_up else "Create my plan", icon="save", on_click=save).classes("mt-3"), "set-go")
+        if v.signed_up:
+            self.draw_health()
+
+    def draw_health(self):
+        v, web = self.v, load_config().web
+        url = health.address(web, self.origin)
+        rows = lambda some: "\n".join(f"- `{k}`: **{name}**" + ("" if f == RECENT else f" ({f.removeprefix(RECENT + '; ')})") for k, name, f in some)
+
+        async def make():
+            if v.health_key and not await self.ask("Make a new key? The one in your Shortcut stops working.", "New key"):
+                return
+            key = await run.io_bound(health.new_key, self.athlete)
+            with self.host, ui.dialog().props("persistent") as d, ui.card():
+                ui.label("Put this key in your Shortcut. It is shown only now. It can add Health data and nothing else.").classes("words")
+                tid(ui.input("Key", value=key).props("readonly").classes("w-full"), "health-key")
+                with ui.row().classes("w-full justify-end"):
+                    ui.button("Copy", icon="content_copy", on_click=lambda: ui.clipboard.write(key)).props("flat")
+                    tid(ui.button("Done", on_click=lambda: d.submit(True)), "health-key-done")
+            await d
+            d.delete()
+            await self.load()
+
+        async def forget():
+            if await self.ask("Remove the key and delete all Apple Health data stored here? What is in your Health app stays.", "Delete"):
+                await run.io_bound(health.forget, self.athlete)
+                await self.load()
+        with tid(ui.element("div").classes("day mt-4"), "set-health"):
+            ui.label("Apple Health").classes("text-lg font-medium")
+            ui.label("A Shortcut on your iPhone can send sleep, HRV, resting heart rate and more. HRV and resting heart rate count when a rest day "
+                     "is decided, after about two weeks of data. It stays on this planner's computer.").classes("muted")
+            ui.label(f"Last received {v.health_at}." if v.health_at else "Waiting for the first data." if v.health_key else "Not set up.").classes("my-2")
+            with ui.row():
+                tid(ui.button("New key" if v.health_key else "Create key", icon="key", on_click=make).props("outline"), "health-new")
+                if v.health_key or v.health_at:
+                    tid(ui.button("Remove", icon="delete", on_click=forget).props("flat color=negative"), "health-forget")
+            for kind, problem in v.health_problems.items():
+                ui.label(f"{kind}: {problem}").classes("text-negative text-sm")
+            with tid(ui.expansion("Set it up with the finished Shortcut", icon="download").classes("w-full"), "health-ready"):
+                ui.markdown(READY.format(name=SHORTCUT))
+                tid(ui.link("Download the Shortcut", "/planner-health.shortcut"), "health-file")
+            with tid(ui.expansion("Or build the Shortcut by hand", icon="phone_iphone").classes("w-full"), "health-guide"):
+                ui.markdown(GUIDE.format(name=SHORTCUT, recent=RECENT, url=url, first=rows(HEALTH), more=rows(MORE_HEALTH)))
 
 
 class CityPicker:
@@ -848,4 +995,4 @@ def html_safe(text):
 def register():
     @ui.page("/")
     def home(request: Request):
-        Page(request.session["athlete"]).build()
+        Page(request.session["athlete"], str(request.base_url).rstrip("/")).build()

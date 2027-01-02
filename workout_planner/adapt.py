@@ -1,6 +1,5 @@
 """Adjust the coming days for what actually happened. It only ever removes load."""
 from datetime import timedelta
-from statistics import mean
 
 from . import library as lib
 
@@ -108,12 +107,13 @@ def spacing(sessions, today, actual, speed):
     return notes
 
 
-def adapt(sessions, baseline, today, actual, impromptu, wellness, cfg, speed):
+def adapt(sessions, baseline, today, actual, impromptu, tired, cfg, speed):
     """sessions are mutated and returned with a list of explanations.
 
     baseline: {monday: planned load before any adaptation}
     actual: {date: recorded load} from Intervals.icu
     impromptu: ExtraSport entries logged by the athlete
+    tired: why the next hard session should be easier, if it should
     """
     notes, g = [], cfg.guardrails
     horizon = today + timedelta(cfg.plan.swap_window_days)
@@ -171,28 +171,10 @@ def adapt(sessions, baseline, today, actual, impromptu, wellness, cfg, speed):
         if excess > 3:
             notes.append(f"this week is still about {excess:.0f} load over plan; keep the rest easy")
 
-    # 3. Readiness: fatigue or recovery markers ease the next key session within two days.
-    reason = readiness(wellness, today, g)
-    if reason:
+    # 3. Tired, but not enough for a rest day: ease the next key session within two days.
+    if tired:
         for s in upcoming():
             if s.day <= today + timedelta(1) and s.workout.hard:
-                _ease(s, speed, reason, notes)
+                _ease(s, speed, tired, notes)
     return sessions, notes
 
-
-def readiness(wellness, today, g):
-    rows = {r.id: r for r in wellness}
-    # Form going into today is yesterday's; today's row already counts planned workouts.
-    now = rows.get(today - timedelta(1))
-    if now and now.ctl is not None and now.ctl - now.atl < g.form_floor:
-        return f"form {now.ctl - now.atl:.0f} is below {g.form_floor}"
-    for field in ("hrv", "hrvSDNN", "restingHR"):
-        get = lambda a, b: [x for n in range(a, b) if (x := getattr(rows.get(today - timedelta(n)), field, None))]
-        recent, base = get(0, 3), get(3, 31)
-        if len(recent) < 2 or len(base) < 10:
-            continue               # missing data is not a signal
-        if field == "restingHR" and mean(recent) > mean(base) + g.rhr_rise:
-            return f"resting HR {mean(recent):.0f} vs usual {mean(base):.0f}"
-        if field != "restingHR" and mean(recent) < mean(base) * g.hrv_drop:
-            return f"HRV {mean(recent):.0f} vs usual {mean(base):.0f}"
-    return None

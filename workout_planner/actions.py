@@ -9,18 +9,19 @@ from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
 
-from . import library as lib
-from . import planner, strength, sync, weather
+from . import health, library as lib
+from . import planner, recovery, strength, sync, weather
 from .adapt import LOAD_PER_HOUR, _monday, impromptu_load
 from .app import App
 from .config import athlete_config
 from .models import (Activity, Added, CalendarView, Card, Counts, DayWeather, Entry, ExtraSport, GymLine, Illness, LiftLog, LiftView, Option,
-                     Outcome, Pick, PlannedEvent, SeasonWeek, SettingsView, View, Wellness)
+                     Outcome, Pick, PlannedEvent, RestDay, SeasonWeek, SettingsView, View, Wellness)
 
 D = date.fromisoformat
 DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 GYM = ("push", "pull", "legs")
 RUNS = [k for k in lib.POOL if k.endswith("run") or k in ("strides", "vo2-4x4", "vo2-5x3", "speed-30s", "hill-sprints", "threshold-long", "half-pace", "hills")]
+MINE = "your choice"
 FTP = ("ftp-test-20", "ftp-test-ramp")
 EXERCISES = [*strength.MAIN, *strength.ACC]
 
@@ -176,11 +177,13 @@ def swap(app, day, choice, slot=None, minutes=None, miles=None, indoor=None):
     s = find(app, day, slot, choice)
     if choice == "original":
         _untest(app, s)
+        recovery.release(app.state.rests, s.key)
         app.state.choices.pop(s.key, None)
         app.state.moves.pop(s.key, None)
         return finish(app, f"{day}: back to the plan")
     can_do(app, choice)
     _untest(app, s)
+    recovery.release(app.state.rests, s.key)
     app.state.choices[s.key] = selection(choice, minutes, miles, indoor)
     return finish(app, f"{day}: {s.workout.name} -> {app.build(app.state.choices[s.key], day).name}")
 
@@ -207,6 +210,7 @@ def skip(app, day, slot=None):
     day = parse_day(day, app.today)
     s = find(app, day, slot)
     _untest(app, s)
+    recovery.release(app.state.rests, s.key)
     extra = next((x for x in app.state.added if x.date == s.origin and x.slot == s.slot), None)
     if extra:                       # an added session simply disappears
         app.state.added.remove(extra)
@@ -224,6 +228,7 @@ def _relocate(app, moves, force, message):
         raise Refused(f"The plan is only published through {app.until}. Generate the following week first.")
     before = set(planner.check(app.chosen()))
     for s, d in moves:
+        recovery.release(app.state.rests, s.key)
         if d == s.origin:
             app.state.moves.pop(s.key, None)
         else:
@@ -309,6 +314,7 @@ def _link(app, day, session):
     if open_:
         s = min(open_, key=lambda s: abs((s.day - day).days))
         app.state.linked[s.key] = s.day
+        recovery.release(app.state.rests, s.key)
         app.state.moves[s.key] = day
         return f", as the {kind} session planned for {s.day:%A}"
     _add_session(app, day, Pick(pick=kind), auto=True)
@@ -406,6 +412,38 @@ def delete_sick(app, index, expect=None):
     return finish(app, f"Removed the illness from {x.start}")
 
 
+def feel(app, how):
+    """The daily check-in. It decides again whether a rest day is due."""
+    if how not in recovery.FEEL:
+        raise Refused("Say fresh, normal, tired or exhausted.")
+    app.state.feel = {k: v for k, v in app.state.feel.items() if k > str(app.today - timedelta(60))} | {str(app.today): how}
+    app.state.rests = {k: r for k, r in app.state.rests.items() if k < str(app.today) or r.why == MINE}
+    app.decide_rest()
+    new = next((f" {k} is now a full rest day. {r.about}" for k, r in app.state.rests.items() if k >= str(app.today) and r.why != MINE), "")
+    return finish(app, f"Noted: {how}.{new}" + (" The next hard session is easier." if app.tired else ""))
+
+
+def rest_day(app, day):
+    """Clear a whole day."""
+    day = parse_day(day, app.today)
+    if not app.today <= day <= app.until:
+        raise Refused(f"Pick a day from today through {app.until}.")
+    if not any(s.day == day and s.workout.sport != "Rest" for s in app.chosen()):
+        raise Refused(f"Nothing is planned on {day}.")
+    app.rest(day, MINE)
+    return finish(app, f"{day} is now a full rest day. {app.state.rests[str(day)].about}")
+
+
+def train_anyway(app, day):
+    day = parse_day(day, app.today)
+    r = app.state.rests.get(str(day))
+    if day < app.today or not r or r.off:
+        raise Refused(f"{day} is not a rest day that can be undone.")
+    app.state.rests[str(day)] = RestDay(why=r.why, off=True)
+    app.tired = None
+    return finish(app, f"{day}: back to training as planned")
+
+
 def location(app, place, message=None):
     """place: a name to look up, or a Place."""
     try:
@@ -417,7 +455,7 @@ def location(app, place, message=None):
 
 
 DAY_OF = {"quality": "Key run or ride", "easy": "Easy run", "extra_easy": "Second easy run, from week 7", "long": "Long run", "ride": "Short ride",
-          "ride_long": "Long ride", "push": "Gym: push", "pull": "Gym: pull", "legs": "Gym: legs", "rest": "Rest and mobility"}
+          "ride_long": "Long ride", "push": "Gym: push", "pull": "Gym: pull", "legs": "Gym: legs", "rest": "Full rest"}
 
 
 GOALS = {"fitness": "General fitness", "5k": "5 km race", "10k": "10 km race", "half": "Half marathon", "marathon": "Marathon", "ride": "Cycling event"}
@@ -437,6 +475,9 @@ def settings(app, form):
         raise Refused("The race day must be within the next year.")
     if form.race_day and goal in planner.RACES and (ride if planner.RACES[goal].sport == "Ride" else run) == 0:
         raise Refused("Your goal needs a sport you gave 0 hours.")
+    used = {"quality", "long", "easy", "ride", "ride_long", *form.gym} if run else {"quality", "ride", "long", *form.gym}
+    if any(getattr(form.days, k) == form.days.rest for k in used - ({"ride", "ride_long"} if ride == 0 else set())):
+        raise Refused("The rest day is a full day off. Give it a weekday of its own.")
     before = set() if first_time else set(planner.check(app.base()))
     new = {"days": form.days, "gym": [x for x in GYM if x in form.gym], "start_weekly_hours": form.start_hours, "max_weekly_hours": form.max_hours,
            "avoid": form.avoid, "injuries": form.injuries.strip(), "signed_up": True,
@@ -499,7 +540,7 @@ def start_over(app):
     gone = [e for e in app.events if (e.external_id or "").startswith(sync.PREFIX)
             and e.day >= app.today and not e.paired_activity_id]
     app.until = app.monday + timedelta(6)
-    app.state.until, app.state.choices, app.state.tests = app.until, {}, []
+    app.state.until, app.state.choices, app.state.tests, app.state.rests = app.until, {}, [], {}
     app.state.moves = {k: v for k, v in app.state.moves.items() if k in app.state.linked}       # these hold results
     app.state.added = [x for x in app.state.added if x.auto]
     kept = {e.external_id for e in app.events if e.external_id} - {e.external_id for e in gone}
@@ -552,10 +593,11 @@ def calendar(client, first, last):
 def view(app):
     """The whole screen."""
     sessions, notes = app.current()
-    now = next((x for x in reversed(app.wellness) if x.id < app.today), Wellness(id=app.today))   # today's row counts planned load
+    now = next((x for x in reversed(app.wellness) if x.id < app.today and x.ctl is not None), Wellness(id=app.today))   # today's row counts planned load
     stage, s, plan = app.season.stage(app.today), app.state.settings, app.cfg.plan
     events = {e.id: e for e in app.events}
-    done = [recorded(a) for a in app.activities]
+    counted = {g.id: g.load for g in app.gym}
+    done = [a.model_copy(update={"load": counted.get(a.id, a.load)}) for a in map(recorded, app.activities)]
     finished = {events[a.event].external_id: (a, events[a.event]) for a in done if a.event in events}
 
     loose = [a for a in done if a.event not in events]
@@ -575,7 +617,7 @@ def view(app):
         if not a and w.sport == "WeightTraining":
             a = recording(s, [x for x in sessions if x.day == s.day])
         return Card(done=a, key=s.key, day=s.day, slot=s.slot, name=e and e.name or w.name, sport=w.sport, kind=w.kind, minutes=w.minutes,
-                    miles=round(w.km / 1.609, 1), load=w.load, hard=w.hard, indoor=w.indoor, chosen=s.chosen or s.key in app.state.moves,
+                    miles=round(w.km / 1.609, 1), load=recovery.usual_gym(app.gym, w.kind[4:]) if w.kind.startswith("gym_") else w.load, hard=w.hard, indoor=w.indoor, chosen=s.chosen or s.key in app.state.moves,
                     logged=s.logged, description=e and e.description or w.description,
                     test=None if a or s.day < app.today else "added" if s.key in app.state.tests and w.tested else "can" if lib.can_test(w) else None)
 
@@ -589,8 +631,10 @@ def view(app):
                                          rain=max(h.prob for h in hours), run=run[1], ride=ride[1]))
     cards = [card(s) for s in app.window(sessions)]
     shown = {c.done.id for c in cards if c.done}
+    night, slept = health.latest(app.state.health, app.today)
     return View(
-        today=app.today, until=app.until, approved=app.state.approved, place=app.place.name,
+        today=app.today, until=app.until, approved=app.state.approved, place=app.place.name, rests={D(k): r for k, r in app.state.rests.items() if not r.off},
+        feel=app.state.feel.get(str(app.today)), signals=app.signals, health_day=night, health=slept, health_at=app.state.health_at, health_key=bool(app.state.health_key), health_problems=app.state.health_problems, forecast=app.forecast(sessions),
         fitness=now.ctl, fatigue=now.atl, form=now.ctl - now.atl if now.ctl is not None and now.atl is not None else None,
         vo2max=next((x.vo2max for x in reversed(app.wellness) if x.vo2max), None),
         actual=app.actual, weather=conditions, sessions=cards, unplanned=[a for a in done if a.id not in shown], notes=notes,

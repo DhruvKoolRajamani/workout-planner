@@ -4,7 +4,7 @@ from datetime import timedelta
 
 from . import actions as do
 from . import library as lib
-from . import planner, strength
+from . import planner, recovery, strength
 from .app import App
 from .config import default_athlete
 from .state import locked
@@ -158,6 +158,10 @@ def main(argv=None):
     command("switch", acts(lambda app, a: do.switch(app, a.date, a.to, a.force)), "exchange two whole days", day, to, flag("--force"))
     command("move", acts(lambda app, a: do.move(app, a.date, a.to, a.slot, a.force)), "move one session", day, to, slot, flag("--force"))
     command("skip", acts(lambda app, a: do.skip(app, a.date, a.slot)), "drop a session", day, slot)
+    command("feel", acts(lambda app, a: do.feel(app, a.how)), "how you feel today; decides whether you need a full rest day",
+            (("how",), {"choices": list(recovery.FEEL)}))
+    command("rest-day", acts(lambda app, a: do.rest_day(app, a.date)), "clear a whole day", day)
+    command("train-anyway", acts(lambda app, a: do.train_anyway(app, a.date)), "undo a rest day", day)
     command("refresh", acts(lambda app, a: do.refresh(app)), "re-plan the rest of the week from what you actually did")
     command("next", cmd_next, "generate the following week")
     command("start-over", acts(lambda app, a: do.start_over(app)), "delete all upcoming planned workouts and generate this week again")

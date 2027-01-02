@@ -27,7 +27,8 @@ extra_easy = 0                  # only used from the seventh week
 [guardrails]
 max_total_step = 1.20           # a week may exceed the 4-week average load by this much
 max_run_step = 1.25
-form_floor = -25                # CTL-ATL below this downgrades the next hard session
+form_tired = -20                # form in % of fitness: one of two points towards a full rest day
+form_rest = -30                 # both points
 load_tolerance = 1.05           # projected week may exceed plan by 5% before trimming
 hrv_drop = 0.85                 # 3-day mean vs 28-day mean
 rhr_rise = 5                    # bpm, 3-day mean above 28-day mean

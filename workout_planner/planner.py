@@ -344,7 +344,7 @@ def _week(week, season, cfg, speed, book):
     gym("push")
     gym("pull")
     gym("legs")
-    add(at("rest"), "mobility", lib.mobility(focus="lower" if number % 2 else "upper"))
+    add(at("quality"), "mobility", lib.mobility(focus="lower" if number % 2 else "upper"))      # the rest day stays empty
 
     # Rides fill what is left of the combined target, bounded by time, never by intensity.
     used = sum(s.workout.load for s in out)
@@ -370,8 +370,6 @@ def _race_week(week, season, speed, book, at, add, gym):
         add(at("easy"), "run", lib.recovery_run(speed, 25))
     if week.ride_target and keep("ride", 2):
         add(at("ride"), "ride", lib.ride(30))
-    if keep("rest", 2):
-        add(at("rest"), "mobility", lib.mobility(15))
     if race.priority != "A":                 # a stepping stone does not stop the upper-body work
         for which in ("push", "pull"):
             if which in gym and keep(which, 4):
@@ -392,7 +390,7 @@ def _ride_week(week, focus, limit, number, at, add, gym):
         first = lib.threshold_ride() if focus in ("threshold", "tempo_long", "sharpen") else lib.vo2_ride()
     for which in ("push", "pull", "legs"):
         gym(which)
-    add(at("rest"), "mobility", lib.mobility(focus="lower" if number % 2 else "upper"))
+    add(at("quality"), "mobility", lib.mobility(focus="lower" if number % 2 else "upper"))
     minutes = min(week.ride_target / 46, limit) * 60
     if minutes < 110:
         add(at("quality"), "ride", lib.ride(max(30, minutes / 2)))

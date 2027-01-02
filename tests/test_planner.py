@@ -1,17 +1,18 @@
 import re
 from datetime import date, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from workout_planner import library as lib
-from workout_planner import planner, sync
+from workout_planner import health, planner, recovery, shortcut, sync
 from workout_planner import strength, weather
-from workout_planner.adapt import adapt, apply_sickness, cap_growth, impromptu_load, readiness, spacing
+from workout_planner.adapt import adapt, apply_sickness, cap_growth, impromptu_load, spacing
 from workout_planner import actions
 from workout_planner.actions import parse_day, parse_sets
 from workout_planner.app import completed_load
 from workout_planner.config import athlete_config
-from workout_planner.models import Entry, Event, ExtraSport, Hour, Illness, LiftLog, LoadSummary, Pushed, Settings, SignUp, State, Wellness
+from workout_planner.models import Entry, Event, ExtraSport, HealthDay, Hour, Illness, LiftLog, LoadSummary, Pushed, RawActivity, Settings, SignUp, State, Wellness
 
 SPEED, START = 2.9, date(2026, 12, 30)
 CFG = athlete_config(Settings())
@@ -112,12 +113,12 @@ def test_foreign_events_are_never_touched():
     assert not d.delete and not d.update
 
 
-def run_adapt(sessions, today, actual=None, impromptu=(), wellness=()):
+def run_adapt(sessions, today, actual=None, impromptu=(), tired=None):
     base = {}
     for s in make():
         m = s.day - timedelta(s.day.weekday())
         base[m] = base.get(m, 0) + s.workout.load
-    return adapt(sessions, base, today, actual or {}, list(impromptu), list(wellness), CFG, SPEED)
+    return adapt(sessions, base, today, actual or {}, list(impromptu), tired, CFG, SPEED)
 
 
 def on_plan(sessions, monday, today):
@@ -153,14 +154,96 @@ def test_gentle_extra_changes_nothing_hard():
     assert not any("Long run" in n for n in notes)
 
 
-def test_readiness():
+def test_signs_of_fatigue_add_up():
     g, t = CFG.guardrails, date(2027, 2, 1)
     row = lambda n, **k: Wellness(**{"id": t - timedelta(n), "ctl": 40, "atl": 45, **k})
-    assert readiness([row(1)], t, g) is None
-    assert "form" in readiness([row(1, atl=70)], t, g)
-    assert readiness([row(0, atl=70), row(1)], t, g) is None     # today's row counts planned load
-    assert "HRV" in readiness([row(n, hrvSDNN=40 if n < 3 else 60) for n in range(30)], t, g)
-    assert "resting HR" in readiness([row(n, restingHR=58 if n < 3 else 48) for n in range(30)], t, g)
+    points = lambda rows, *a, **k: recovery.score(recovery.signals(rows, t, g, *a, **k))
+    assert points([row(1)]) == 0
+    assert points([row(1, atl=49)]) == 1 and points([row(1, atl=53)]) == 2
+    assert points([row(0, atl=70), row(1)]) == 0                       # today's row counts planned load
+    assert points([row(1)], done=150) == 2                             # but what was done today counts for tomorrow
+    assert points([row(1, atl=49)], "tired") == 2 and points([row(1, atl=49)], "fresh") == 0
+    assert points([row(1)], "exhausted") == 2 and points([row(1, atl=49)], None, [5, 8]) == 2
+    low = recovery.signals([row(n, hrv=40 if n < 3 else 60, hrvSDNN=40 if n < 3 else 60, restingHR=58 if n < 3 else 48) for n in range(30)], t, g)
+    assert [s.text.split(" ")[0] for s in low] == ["HRV", "resting"] and recovery.score(low) == 2
+    assert points([Wellness(id=t - timedelta(1), ctl=5, atl=11)]) <= 1     # somebody who just started
+
+
+def test_every_week_has_a_full_rest_day():
+    used = {s.day for s in make()}
+    day = date(2027, 1, 4)
+    while day < date(2027, 5, 24):
+        week = [day + timedelta(n) for n in range(7)]
+        assert set(week) - used, day
+        day += timedelta(7)
+    race_days = {r.day for r in planner.read_races(calendar(), START)}
+    assert all(d in race_days or d + timedelta(1) in race_days for d in used if d.weekday() == CFG.days.rest)
+
+
+def test_a_cleared_day_trades_places_with_the_rest_day():
+    tue, wed, fri, sun = (date(2027, 1, d) for d in (5, 6, 8, 10))
+    r = recovery.clear(make(), wed, "x", CFG.days.rest, sun)
+    after = recovery.apply(make(), {str(wed): r})
+    assert not [s for s in after if s.day == wed] and [s for s in after if s.day == fri] and planner.check(after) == []
+    assert len(r.moved) + len(r.dropped) == len([s for s in make() if s.day == wed])
+    late = recovery.clear(make(), sun, "x", CFG.days.rest, sun)        # the rest day has passed: nothing is made up
+    assert not late.moved and late.dropped and late.about.startswith("Left out")
+    assert len(recovery.apply(make(), {str(wed): r.model_copy(update={"off": True})})) == len(make())
+    rests = {str(wed): r}
+    recovery.release(rests, next(iter(r.moved)))
+    assert len(rests[str(wed)].moved) == len(r.moved) - 1
+
+
+def rest_app(today, atl=40, picked=(), **state):
+    from types import SimpleNamespace as NS
+    from workout_planner.app import App
+    app = NS(state=State(**state), today=today, until=date(2027, 1, 10), cfg=CFG, events=[], activities=[], gym=[], actual={today - timedelta(1): 60},
+             wellness=[Wellness(id=today - timedelta(n), ctl=40, atl=atl) for n in range(3)])
+
+    def chosen():
+        out = make()
+        for s in out:
+            s.chosen = s.key in picked
+        return recovery.apply(out, app.state.rests)
+    app.chosen = chosen
+    app.rest = lambda *a: App.rest(app, *a)
+    app.decide_rest = lambda: App.decide_rest(app)
+    app.decide_rest()
+    return app
+
+
+def test_a_rest_day_is_decided_once_and_can_be_undone(monkeypatch):
+    monkeypatch.setattr(actions, "finish", lambda app, m: m)
+    wed = date(2027, 1, 6)
+    here = lambda app, d=wed: [s for s in app.chosen() if s.day == d]
+    assert here(rest_app(wed)) and not here(rest_app(wed, atl=53))
+    app = rest_app(wed)
+    assert "full rest day" in actions.feel(app, "exhausted") and not here(app)
+    actions.train_anyway(app, wed)
+    app.decide_rest()
+    assert here(app)
+    with pytest.raises(actions.Refused):
+        actions.train_anyway(app, wed)
+    actions.feel(app, "tired")
+    assert here(app) and app.tired == "you feel tired"                 # one sign eases, two make a rest day
+    actions.rest_day(app, wed)
+    assert not here(app) and "your choice" == app.state.rests[str(wed)].why
+    actions.feel(app, "fresh")
+    assert not here(app)                                               # your own rest day stays
+    keys = [s.key for s in here(rest_app(wed))]
+    mine = rest_app(wed, atl=53, picked=keys)
+    assert here(mine) and "you picked" in mine.rest_note
+    actions.feel(mine, "exhausted")
+    assert not here(mine)
+    after = rest_app(wed, atl=53)
+    after.state.rests, after.actual = {}, {wed: 60}                    # trained already: tomorrow is the rest day
+    after.decide_rest()
+    assert here(after) and not here(after, wed + timedelta(1))
+    again = rest_app(wed, atl=53)
+    again.state.rests, again.actual = {}, {}                           # yesterday was a day off: easier, not off again
+    again.decide_rest()
+    assert here(again) and again.tired
+    assert not rest_app(wed, atl=53, sick=[Illness(start=wed)]).state.rests
 
 
 def test_bad_input():
@@ -681,3 +764,167 @@ def test_adding_and_removing_a_fatigue_test(monkeypatch):
         with pytest.raises(actions.Refused):
             wrong()
     assert actions.selection("ftp-test-20").indoor is True and actions.selection("ftp-test-20", indoor=False).indoor is False
+
+
+# ---------- gym effort ----------
+
+def lifted(day, rpe=None, load=15, minutes=45, name="Push + core"):
+    return RawActivity(id=f"g{day}", type="WeightTraining", name=name, start_date_local=f"{day}T18:00:00", moving_time=minutes * 60, icu_training_load=load, icu_rpe=rpe)
+
+
+def test_gym_counts_by_effort_when_that_is_more():
+    d = date(2027, 1, 4)
+    log = lambda day, rpe: LiftLog(date=day, exercise="bench", sets=[], rpe=rpe)
+    one = lambda a, logs=(): recovery.gym_loads([a], logs)[0]
+    assert one(lifted(d, 7)).load == 60 and one(lifted(d, 7, load=90)).load == 90
+    assert one(lifted(d), [log(d, 8)]).load == 75                       # no overall rating: the logged exercises
+    assert one(lifted(d)).load == recovery.USUAL
+    both = recovery.gym_loads([lifted(d, 5), lifted(d + timedelta(2))], [])
+    assert both[1].load == both[0].load and not both[1].rated            # an unrated one costs what yours usually do
+    assert recovery.gym_loads([], [log(d, 7)])[0].load == 60             # the watch stayed off
+
+
+def test_gym_effort_raises_fitness_and_fatigue():
+    t = date(2027, 2, 1)
+    rows = [Wellness(id=t - timedelta(1), ctl=40, atl=40)]
+    gym = [recovery.gym_loads([lifted(t - timedelta(n), 7)], [])[0] for n in (1, 3, 5)]
+    more, start = recovery.unseen(gym, []), recovery.steady(gym, 3)
+    fit, tired = recovery.fitness(rows, t, None, more, start)
+    assert fit > 40 and tired > 40 and recovery.percent((fit, tired)) > -15     # a normal week of lifting is no alarm
+    assert recovery.percent(recovery.fitness(rows, t, None, more)) < recovery.percent((fit, tired))
+    assert recovery.fitness(rows, t) == (40, 40)
+
+
+# ---------- Apple Health ----------
+
+def phone(**parts):
+    return "\n".join("\n".join([k, *sum(([str(x) for x in col] for col in zip(*rows)), [])]) for k, rows in parts.items())
+
+
+NIGHT = [("2027-01-04T23:00:00-05:00", "2027-01-05T02:00:00-05:00", "Core"), ("2027-01-05T02:00:00-05:00", "2027-01-05T03:00:00-05:00", "Deep"),
+         ("2027-01-05T03:00:00-05:00", "2027-01-05T03:10:00-05:00", "Awake"), ("2027-01-04T23:30:00-05:00", "2027-01-05T01:00:00-05:00", "Asleep"),
+         ("2027-01-04T22:00:00-05:00", "2027-01-05T07:00:00-05:00", "In Bed")]
+
+
+def test_reads_what_the_phone_sends():
+    tz, d = ZoneInfo("America/New_York"), date(2027, 1, 5)
+    found, counts, problems = health.read(phone(hrv=[("2027-01-04T23:45:00-05:00", "50.04"), ("2027-01-05T02:30:00-05:00", "60,1 ms"), ("2027-01-05T15:00:00-05:00", 20)],
+                                                sleep=NIGHT, steps=[("Jan 5, 2027 at 12:00\u202fAM", "10,250")], oxygen=[("2027-01-05", 0.97)]), tz)
+    assert not problems and found == {d: {"sleep": 240, "core": 180, "deep": 60, "awake": 10, "hrv": 55.1, "steps": 10250, "oxygen": 97}, date(2027, 1, 4): {"hrv": None}}
+    assert counts["sleep"] == 1
+    codes = {"Core": 3, "Deep": 4, "Awake": 2, "Asleep": 1, "In Bed": 0}
+    assert health.read(phone(sleep=[(a, b, codes[x]) for a, b, x in NIGHT]), tz)[0] == health.read(phone(sleep=NIGHT), tz)[0]
+    early = [("2027-01-04T21:00:00-05:00", "2027-01-04T23:00:00-05:00", "Core")]
+    assert list(health.read(phone(sleep=early), tz)[0]) == [d]            # before midnight still belongs to the next morning
+
+
+@pytest.mark.parametrize("text, says", [
+    ("hrv\n2027-01-05\n3799699475559243000", "cannot be right"), ("hrv\n2027-01-05", "do not split"), ("hrv\nsoon\n50", "not a date"),
+    ("hrv\n2027-01-05\nhigh", "not a number"), ("sleep\n2027-01-05\n2027-01-05\nFlying", "not a stage")])
+def test_says_what_it_cannot_read(text, says):
+    found, _, problems = health.read(text + "\nsteps\n2027-01-05\n100", ZoneInfo("UTC"))
+    assert says in next(iter(problems.values())) and list(found.values()) == [{"steps": 100}]
+
+
+def test_a_cut_off_first_day_keeps_what_is_stored():
+    a, b = date(2027, 1, 4), date(2027, 1, 5)
+    old = {str(a): HealthDay(steps=9000), str(b): HealthDay(steps=10, hrv=50)}
+    new = health.merge(old, {a: {"steps": 200}, b: {"steps": 8000}}, b)
+    assert new == {str(a): HealthDay(steps=9000), str(b): HealthDay(steps=8000, hrv=50)}
+
+
+def test_apple_health_fills_gaps_only():
+    d = date(2027, 1, 5)
+    rows = health.fill([Wellness(id=d, ctl=40, restingHR=48)], {str(d): HealthDay(hrv=50, resting_hr=55), "2027-01-06": HealthDay(hrv=51)})
+    assert (rows[0].hrvSDNN, rows[0].restingHR, rows[0].ctl) == (50, 48, 40) and rows[1].hrvSDNN == 51
+
+
+def test_the_phone_key_adds_health_data_and_nothing_else(tmp_path, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from workout_planner import service
+    from workout_planner.models import Env, Login
+    data = {}
+    monkeypatch.setattr(health.state, "load", lambda a: data.get(a, State()))
+    monkeypatch.setattr(health.state, "current", lambda a: data.get(a, State()))
+    monkeypatch.setattr(health.state, "save", lambda a, s: data.update({a: s}))
+    monkeypatch.setattr(health.state, "DATA", tmp_path)
+    monkeypatch.setattr(health, "login", lambda a: Login(api_key="x") if a in ("i1", "i2") else Login())
+    app = FastAPI()
+    service.add_health(app)
+    app.get("/api/view")(lambda: 1)
+    app.add_middleware(service.Gate, env=Env(), attempts=service.Attempts())
+    web, key = TestClient(app), health.new_key("i1")
+    health.new_key("i2")
+    send = lambda key, body, **k: web.post("/apple-health", json=body, headers={"Authorization": f"Bearer {key}"}, **k)
+    good = {"data": phone(hrv=[(f"{date.today()}T00:01:00", 50)])}
+    r = send(key, good)
+    assert r.status_code == 200 and "hrv 1 days" in r.text and data["i1"].health and not data["i2"].health
+    assert key not in str(data)
+    assert send(key.replace("i1", "i2"), good).status_code == 401 and send("i9.x", good).status_code == 401 and send("", good).status_code == 401
+    assert web.get("/api/view", headers={"Authorization": f"Bearer {key}"}).status_code == 401
+    assert send(key, {"data": "hrv\nresting_hr"}).status_code == 422 and send(key, {"x": 1}).status_code == 422
+    assert send(key, {"data": "x" * 2_100_000}).status_code == 413
+    health.forget("i1")
+    assert not data["i1"].health and send(key, good).status_code == 401
+
+
+def test_one_line_per_sample_reads_the_same():
+    tz = ZoneInfo("America/New_York")
+    rows = "sleep\n" + "\n".join(" | ".join(n) for n in NIGHT) + "\nhrv\n2027-01-05T02:30:00-05:00 | 60.1 ms"
+    assert health.read(rows, tz)[0] == health.read(phone(sleep=NIGHT, hrv=[("2027-01-05T02:30:00-05:00", "60.1")]), tz)[0]
+    assert "needs 2 parts" in health.read("hrv\n2027-01-05 | 50 | 60", tz)[2]["hrv"]
+
+
+def test_the_shortcut_file_holds_together():
+    import plistlib
+    made = plistlib.loads(shortcut.file("https://home.example:8443/apple-health", "https://plan.example/"))
+    acts = made["WFWorkflowActions"]
+    name = lambda a: a["WFWorkflowActionIdentifier"].removeprefix("is.workflow.actions.")
+    made_ids, loops = set(), 0
+    def used(x):
+        if isinstance(x, dict):
+            if "OutputUUID" in x:
+                yield x["OutputUUID"]
+            for v in x.values():
+                yield from used(v)
+        elif isinstance(x, list):
+            for v in x:
+                yield from used(v)
+    def texts(x):
+        if isinstance(x, dict):
+            if "attachmentsByRange" in x:
+                yield x
+            for v in x.values():
+                yield from texts(v)
+        elif isinstance(x, list):
+            for v in x:
+                yield from texts(v)
+    for a in acts:
+        p = a["WFWorkflowActionParameters"]
+        assert set(used(p)) <= made_ids                                  # nothing is used before it exists
+        made_ids |= {p["UUID"]} if "UUID" in p else set()
+        loops += {0: 1, 2: -1}.get(p.get("WFControlFlowMode"), 0)
+        assert 0 <= loops <= 1
+        for t in texts(p):
+            assert {f"{{{i}, 1}}" for i, c in enumerate(t["string"]) if c == shortcut.SLOT} == set(t["attachmentsByRange"])
+    asks = made["WFWorkflowImportQuestions"]
+    assert [name(acts[q["ActionIndex"]]) for q in asks] == ["gettext", "gettext"] and acts[asks[1]["ActionIndex"]]["WFWorkflowActionParameters"]["WFTextActionText"] == ""
+    kinds = [k[0] for g in shortcut.GROUPS for k in g]
+    assert set(kinds) <= {*health.KINDS, "sleep"} and len(set(kinds)) == len(kinds)
+    sent = [name(a) for a in acts]
+    assert sent.count("downloadurl") == len(shortcut.GROUPS) and sent.index("openurl") < sent.index("filter.health.quantity")
+
+
+def test_daytime_hrv_goes_once_there_are_nights():
+    tz, mon, tue = ZoneInfo("America/New_York"), date(2027, 1, 4), date(2027, 1, 5)
+    samples = [("2027-01-04T15:00:00-05:00", 150), ("2027-01-05T02:30:00-05:00", 60), ("2027-01-05T15:00:00-05:00", 120)]
+    before = health.merge({}, health.read(phone(hrv=samples), tz)[0], tue)
+    assert before[str(mon)].hrv == 150 and before[str(tue)].hrv == 90
+    found, counts, _ = health.read(phone(hrv=samples, sleep=NIGHT), tz)
+    after = health.merge(before, found, tue)
+    assert after[str(mon)].hrv is None and after[str(tue)].hrv == 60 and counts["hrv"] == 1
+
+
+def test_a_dropped_kind_in_an_old_file_is_ignored():
+    assert State(health={"2027-01-05": {"steps": 5, "dropped": None}}).health["2027-01-05"].steps == 5
