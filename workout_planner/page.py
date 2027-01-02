@@ -28,6 +28,9 @@ MORE_HEALTH = (("respiration", "Respiratory Rate", RECENT), ("oxygen", "Blood Ox
                ("steps", "Steps", RECENT + "; Group By Day"), ("active_energy", "Active Energy or Active Calories", RECENT + "; Group By Day"),
                ("exercise", "Exercise Minutes or Exercise Time", RECENT + "; Group By Day"), ("daylight", "Time in Daylight", RECENT + "; Group By Day"),
                ("walking_hr", "Walking Heart Rate Average", RECENT), ("vo2max", "Cardio Fitness or VO2 Max", LAST), ("weight", "Weight", LAST))
+ONE_SOURCE = ("**Count each step once.** Shortcuts adds up what your watch and your iPhone recorded. In Find Health Samples for steps, active energy and exercise, "
+              "press **Add Filter** and set **Source** to your Apple Watch. Keep the filters on **All** and **Group By Day** as it is. "
+              "Then compare one day with the Health app.")
 READY = """
 The file below is the finished Shortcut. Apple only accepts it after a Mac has signed it, once. Put on the home screen, it opens the planner and sends your Health data each time.
 
@@ -45,7 +48,9 @@ shortcuts sign --mode anyone --input ~/Downloads/planner-health-unsigned.shortcu
 
 **5. Run it once** on your home Wi-Fi with the phone unlocked. Allow each kind of Health data, and choose **Always Allow** for the planner's address.
 
-**6. Make it your planner icon.** In the Shortcut's menu choose **Add to Home Screen**, name it Workout Planner, and remove the old icon. The planner then opens in your browser, where you sign in once.
+**6.** {one_source}
+
+**7. Make it your planner icon.** In the Shortcut's menu choose **Add to Home Screen**, name it Workout Planner, and remove the old icon. The planner then opens in your browser, where you sign in once.
 
 The line above shows when data last arrived. If a kind says there are no samples although the Health app has some, open the Shortcut, tap the **Type** in its Find Health Samples and pick it from the list again: that sets the name your iOS version uses. Also check that Shortcuts may read it (Health, your picture, Apps, Shortcuts). Delete the part for a kind your Health app has no data for, as an empty one stops the rest.
 """
@@ -86,6 +91,8 @@ resting_hr
 **More data, once that works.** Each of these is one more Find Health Samples and three more lines in the text (heading, Start Date, Value). Leave out what your Health app has no data for: an empty result can stop a Shortcut.
 
 {more}
+
+{one_source}
 
 Each run sends the last 14 days again, so missed days fill themselves in.
 """
@@ -944,10 +951,10 @@ class Page:
             for kind, problem in v.health_problems.items():
                 ui.label(f"{kind}: {problem}").classes("text-negative text-sm")
             with tid(ui.expansion("Set it up with the finished Shortcut", icon="download").classes("w-full"), "health-ready"):
-                ui.markdown(READY.format(name=SHORTCUT))
+                ui.markdown(READY.format(name=SHORTCUT, one_source=ONE_SOURCE))
                 tid(ui.link("Download the Shortcut", "/planner-health.shortcut"), "health-file")
             with tid(ui.expansion("Or build the Shortcut by hand", icon="phone_iphone").classes("w-full"), "health-guide"):
-                ui.markdown(GUIDE.format(name=SHORTCUT, recent=RECENT, url=url, first=rows(HEALTH), more=rows(MORE_HEALTH)))
+                ui.markdown(GUIDE.format(name=SHORTCUT, recent=RECENT, url=url, first=rows(HEALTH), more=rows(MORE_HEALTH), one_source=ONE_SOURCE))
 
 
 class CityPicker:

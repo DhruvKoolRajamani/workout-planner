@@ -151,6 +151,7 @@ under Settings, Apple Health, and follows the steps there. No developer account 
 - The text has a heading per kind (`hrv`), then its start dates, then its values, one per line; `sleep` has end dates in between. `workout_planner/health.py` turns
   that into one row a day in the athlete's `health` column, in the same Parquet file as everything else.
 - Sleep counts for the day you wake up. HRV counts only while asleep, if there is sleep data. Where Intervals.icu has HRV or resting heart rate itself, that wins.
+- Steps, active energy and exercise need a filter on the watch as Source, or Shortcuts counts the watch and the iPhone both. The file cannot set it, as the name differs per person.
 - It works on the home network. Through a public name protected by Cloudflare Access the Shortcut cannot sign in; missed days arrive with the next run.
 
 ## Data
