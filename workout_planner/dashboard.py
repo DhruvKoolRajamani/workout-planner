@@ -3,7 +3,7 @@ from datetime import timedelta
 from statistics import mean, stdev
 
 from . import recovery
-from .models import Dashboard, DashDay, DashWeek, HealthDay, Ring, Vital
+from .models import Dashboard, DashDay, DashWeek, Dial, HealthDay, Ring, Vital
 
 NEED = 480                                      # minutes of sleep that count as enough
 BASE, FEWEST = 30, 7                            # days a baseline looks back, and how many of them must have a value
@@ -129,6 +129,41 @@ def ramp_vital(ramp):
     state, word = (("bad", "Building too fast") if ramp > 8 else ("warn", "Building fast") if ramp > 5 else ("good", "Building steadily") if ramp >= 0.5
                    else ("idle", "Holding steady") if ramp > -1.5 else ("idle", "Easing off"))
     return Vital(value=ramp, unit="a week", state=state, word=word)
+
+
+def dials(d, today, planned, vo2):
+    """The status row: what today asks for, where the week stands, and the two slow numbers."""
+    now = next((x for x in reversed(d.days) if x.fitness is not None), None)
+    fitness = now.fitness if now else None
+    size = planned / max(fitness or 0, 20)
+    out = [Dial(title="Planned today", value=f"{planned:.0f}", share=_clamp(size / 2.5, 0, 1), state="info" if planned else "idle",
+                word="Rest day" if not planned else "Light day" if size < 0.7 else "Usual day" if size <= 1.4 else "Big day",
+                note="Training load" if not planned or not fitness else f"Load, {size:.1f} times a usual day")]
+    monday = today - timedelta(today.weekday())
+    week = next((w for w in d.weeks if w.start == monday), None)
+    done = sum(x.load or 0 for x in d.days if x.day >= monday)
+    share = done / week.target if week and week.target else 0
+    out.append(Dial(title="This week", value=f"{done:.0f}", share=_clamp(share, 0, 1), state="idle" if not share else "info" if share < 0.85 else "good" if share <= 1.15 else "warn",
+                    word=f"{share:.0%} of target" if week and week.target else "No target", note=f"Load, of {week.target:.0f}" if week and week.target else "Load so far"))
+    if fitness is None:
+        out.append(Dial(title="Fitness", value="–", share=0, state="idle", word="No data"))
+    else:
+        peak = max(x.fitness for x in d.days if x.fitness is not None)
+        before = next((x.fitness for x in d.days if x.day == now.day - timedelta(28)), None)
+        rise = None if before is None else round(fitness) - round(before)
+        out.append(Dial(title="Fitness", value=f"{fitness:.0f}", share=_clamp(fitness / peak, 0, 1) if peak else 0, state="info",
+                        word="Peak of 90 days" if fitness >= 0.99 * peak else f"{fitness / peak:.0%} of 90-day peak",
+                        note=f"Fatigue {now.fatigue:.0f}" + ("" if rise is None else f", {rise:+d} in 4 weeks" if rise else ", same as 4 weeks ago")))
+    if not vo2:
+        out.append(Dial(title="VO2 max", value="–", share=0, state="idle", word="No data", note="Comes from your watch through Apple Health"))
+    else:
+        last = max(vo2)
+        first = min(k for k in vo2)
+        rise = vo2[last] - vo2[first]
+        out.append(Dial(title="VO2 max", value=f"{vo2[last]:.0f}", share=_clamp((vo2[last] - 25) / 40, 0.02, 1), state="info",
+                        word="First reading" if first == last else "Unchanged" if abs(rise) < 0.5 else f"{rise:+.1f} since {first:%b} {first.day}",
+                        note=f"Watch estimate, {last:%b} {last.day}"))
+    return out
 
 
 def build(today, wellness, health, done, recorded, planned, ahead, summary, targets, activities, days=90):

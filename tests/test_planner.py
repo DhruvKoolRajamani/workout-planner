@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from workout_planner import library as lib
-from workout_planner import dashboard, health, planner, recovery, shortcut, sync
+from workout_planner import dashboard, health, planner, progress, recovery, shortcut, sync
 from workout_planner import strength, weather
 from workout_planner.adapt import adapt, apply_sickness, cap_growth, impromptu_load, spacing
 from workout_planner import actions
@@ -1162,6 +1162,7 @@ def test_reading_again_skips_the_kept_copy(monkeypatch):
     reads = []
     monkeypatch.setattr(service, "stamp", lambda athlete: 1)
     monkeypatch.setattr(service, "_cache", {})
+    monkeypatch.setattr(service, "study_soon", lambda *a: None)
     monkeypatch.setattr(service, "Kept", lambda **k: type("Kept", (), k))
     monkeypatch.setattr(service, "read", lambda athlete, query: reads.append(1) or len(reads))
     assert [service.view("i1"), service.view("i1"), service.view("i1", -1)] == [1, 1, 2]
@@ -1179,3 +1180,75 @@ def test_a_harder_session_goes_when_the_morning_is_tired_but_not_at_night(monkey
     app.state.evening = {}
     actions.feel(app, "tired")
     assert today_run(app).name == planned and not app.state.checked
+
+
+# ---------- progress ----------
+
+def recording(hr, speed, minutes=60, fade=0):
+    """One sample a second; fade: beats more in the second half."""
+    n = minutes * 60
+    return {"time": list(range(n)), "heartrate": [hr + (fade if t >= (n + 600) / 2 else 0) for t in range(n)], "velocity_smooth": [speed] * n}
+
+
+def test_only_easy_minutes_count():
+    s = progress.steady(recording(150, 2.4), "Run", 3.0)
+    assert s == {"minutes": 50, "hr": 150, "work": 2.4, "drift": 0}         # without the first ten minutes
+    assert progress.steady(recording(170, 3.0), "Run", 3.0) is None          # at threshold: not easy
+    assert progress.steady(recording(150, 2.4, minutes=20), "Run", 3.0) is None
+    assert progress.steady(recording(150, 2.4, fade=15), "Run", 3.0)["drift"] == 10
+    assert progress.steady(recording(150, 2.3), "Run", 3.0, hills=1.1)["work"] == 2.53
+    assert progress.steady({}, "Ride", 200) is None
+
+
+def easy(day, hr, work=2.4, rest=50, **k):
+    from workout_planner.models import Steady
+    return Steady(day=day, sport="Run", minutes=40, hr=hr, work=work, rest=rest, **k)
+
+
+def test_a_slower_run_does_not_look_fitter():
+    same = [progress.at_reference(easy(START, 50 + 100 * f, 2.4 * f), 2.4) for f in (0.8, 1, 1.1)]
+    assert all(abs(x - 150) < 0.01 for x in same)
+
+
+def test_the_heart_rate_trend_waits_for_enough_sessions():
+    from workout_planner.models import Point
+    history = [Point(day=START - timedelta(14 * n), value=3.0 - 0.02 * n) for n in range(12, -1, -1)]
+    run = lambda sessions: progress.sport_progress("Run", START, history, 3.0, sessions)
+    falling = [easy(START - timedelta(7 * n), 145 + n) for n in range(8)]
+    few, many = run(falling[:5]), run(falling)
+    assert few.easy_slope is None and "5 over 28 days" in few.easy_word and len(few.easy) == 5
+    assert many.easy_slope < -4 and many.easy_state == "good" and many.easy_line[0] > many.easy_line[1]
+    noisy = run([easy(START - timedelta(5 * n), hr) for n, hr in enumerate((128, 153, 151, 143, 145, 140))])
+    assert noisy.easy_slope is None and not noisy.easy_line and "No clear trend" in noisy.easy_word
+    assert many.state == "good" and many.change > 3 and many.best == many.now == 3.0
+    assert progress.sport_progress("Ride", START, [], 200, []) is None
+
+
+def test_race_outlook():
+    from workout_planner.models import RaceDay
+    half = lambda seconds: RaceDay(sport="Run", metres=21097, day=START + timedelta(90), name="Half", priority="B", seconds=seconds)
+    see = lambda seconds, speed=3.0: progress.outlook([half(seconds)], speed, START)
+    o = see(7200)
+    assert o.best < o.likely < o.worst and o.days == 90 and abs(21097 / (o.need * 0.94) - 7200) < 1
+    assert see(7600).state == "good" and see(7400).state == "info" and see(6600).state == "warn" and see(None).state == "idle"
+    ride = RaceDay(sport="Ride", metres=100000, day=START, name="Ride", seconds=9000)
+    assert progress.outlook([ride], 3.0, START) is None and progress.outlook([half(7200)], None, START) is None
+
+
+def test_thresholds_from_intervals():
+    from workout_planner.models import Curve
+    good = {"end_date_local": "2026-12-30T00:00:00", "paceModels": [{"type": "CS", "criticalSpeed": 2.9, "r2": 0.999}]}
+    poor = {"end_date_local": "2026-12-16T00:00:00", "paceModels": [{"type": "CS", "criticalSpeed": 2.9, "r2": 0.6}]}
+    assert [p.value for p in progress.threshold_points([Curve(**good), Curve(**poor), Curve(end_date_local="2026-12-02T00:00:00")])] == [2.9]
+    rows = [Wellness(id=START - timedelta(n), sportInfo=[{"type": "Ride", "eftp": 200 - n}]) for n in range(30)]
+    assert [p.value for p in progress.eftp_points(rows)] == [172, 179, 186, 193, 200]
+    windows = progress.threshold_windows(START)
+    assert len(windows) == 27 and windows[-1] == (START - timedelta(90), START)
+
+
+def test_status_dials():
+    d = dashboard.build(START, [Wellness(id=START - timedelta(n), ctl=40 - n / 10, atl=45, ctlLoad=50) for n in range(60)], {}, 0, 0, 90, {}, {}, [], [])
+    dials = {x.title: x for x in dashboard.dials(d, START, 90, {START: 46})}
+    assert dials["Planned today"].word == "Big day" and dials["Fitness"].value == "39" and dials["VO2 max"].word == "First reading"
+    empty = dashboard.build(START, [], {}, 0, 0, 0, {}, {}, [], [])
+    assert [x.word for x in dashboard.dials(empty, START, 0, {})] == ["Rest day", "No target", "No data", "No data"]

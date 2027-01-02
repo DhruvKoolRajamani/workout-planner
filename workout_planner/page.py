@@ -96,6 +96,11 @@ resting_hr
 
 Each run sends the last 14 days again, so missed days fill themselves in.
 """
+# After each draw of the plan: go to today's card, or back to where the reader was. The button shows while today is out of sight.
+TO_TODAY = "document.querySelector('.day.now')?.scrollIntoView({block: 'start', behavior: '%s'})"
+SETTLE = """(() => { const now = document.querySelector('.day.now'), back = document.querySelector('.back'); if (!now || !back) return;
+  const to = %s; if (to === null) now.scrollIntoView({block: 'start'}); else window.scrollTo(0, to);
+  new IntersectionObserver(e => back.classList.toggle('on', !e[e.length - 1].isIntersecting), {rootMargin: '-60px 0px 0px 0px'}).observe(now); })()"""
 CSS = """
 .nicegui-content{padding:0;gap:0}
 .page{width:100%;max-width:1320px;margin:0 auto;padding:16px}
@@ -104,7 +109,8 @@ CSS = """
 .day.now{border:2px solid var(--q-primary)}
 .session{border-top:1px solid #8882;padding-top:8px;width:100%}
 .muted{opacity:.7;font-size:13px}
-.stat{min-width:64px}.stat b{font-size:22px;font-weight:600;display:block;line-height:1.2}
+.day.now{scroll-margin-top:12px}
+.back{position:fixed!important;right:16px;bottom:16px;z-index:5;opacity:0;pointer-events:none;transition:opacity .2s}.back.on{opacity:1;pointer-events:auto}
 .words{white-space:pre-wrap;font-size:14px}
 .q-btn{text-transform:none}
 .month{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:6px;width:100%}
@@ -170,7 +176,7 @@ class Page:
                 ui.label(str(e)).classes("muted")
                 ui.button("Try again", on_click=lambda: self.load())
             return
-        self.draw()
+        await self.redraw()
 
     async def watch(self):
         """Pick up changes made in the terminal, a new day and, on the Today and Plan tabs, newly recorded activities."""
@@ -185,7 +191,7 @@ class Page:
                 return                       # keep what is on screen; the next round tries again
             if v != self.v and not self.busy and self.tab in ("Today", "Plan"):
                 self.v = v
-                self.draw()
+                await self.redraw()
 
     async def do(self, action, *args, dialog=None, **kwargs):
         """Run an action, say what happened, redraw. Returns True if it was done."""
@@ -274,10 +280,27 @@ class Page:
             self.tab = e.value
             if self.v:
                 self.draw()
+                if self.tab == "Plan" and self.v.signed_up and self.v.approved:      # a new plan starts at the top, with its Upload button
+                    self.settle()
+                else:
+                    self.host.client.run_javascript("window.scrollTo(0, 0)")
         self.tabs.on_value_change(changed)
         self.tabs.set_value("Today")
         ui.timer(0.1, self.load, once=True)
         ui.timer(30, self.watch)
+
+    def settle(self, at=None):
+        """at: a scroll position to return to; without one, today's card."""
+        self.host.client.run_javascript("setTimeout(() => %s, 60)" % (SETTLE % ("null" if at is None else at)))
+
+    async def redraw(self):
+        """Draw again without losing the reader's place."""
+        try:
+            at = await self.host.client.run_javascript("window.scrollY", timeout=2)
+        except TimeoutError:
+            at = 0
+        self.draw()
+        self.settle(at or 0) if self.tab == "Plan" else self.host.client.run_javascript(f"window.scrollTo(0, {at or 0})")
 
     def draw(self):
         self.body.clear()
@@ -304,14 +327,6 @@ class Page:
         if not v.signed_up:
             return self.draw_settings()
         monday = v.today - timedelta(v.today.weekday())
-        done = sum(x for d, x in v.actual.items() if d >= monday)
-        with ui.row().classes("w-full items-center gap-x-4 gap-y-2 mb-3"):
-            for label, value in (("Fitness", v.fitness), ("Fatigue", v.fatigue), ("Form", v.form), ("VO2 max", v.vo2max),
-                                 ("Week load", done)):
-                if value is not None:
-                    with ui.element("div").classes("stat"):
-                        ui.html(f"<b>{value:+.0f}</b>" if label == "Form" else f"<b>{value:.0f}</b>", sanitize=False)
-                        ui.label(label).classes("muted")
         with ui.row().classes("w-full gap-2 mb-3"):
             tid(ui.button("Refresh week", icon="refresh", on_click=lambda: self.do(do.refresh)), "refresh")
             tid(ui.button("Next week", icon="date_range", on_click=lambda: self.do(do.next_week)).props("outline"), "next")
@@ -331,7 +346,8 @@ class Page:
                 for n in v.notes:
                     ui.label(n).classes("words")
         weather = {w.day: w for w in v.weather}
-        first, last = min([monday, *(s.day for s in v.sessions if s.day >= monday)]), v.until
+        week_ago = monday - timedelta(7)           # last week too, to look back at
+        first, last = min([monday, *(d for d in (*(s.day for s in v.sessions), *v.actual) if d >= week_ago)]), v.until
         with ui.element("div").classes("days"):
             for n in range((last - first).days + 1):
                 day = first + timedelta(n)
@@ -339,6 +355,7 @@ class Page:
                 extra = [a for a in v.unplanned if a.day == day]
                 if day >= v.today or here or extra or v.actual.get(day):
                     self.draw_day(day, here, extra, weather.get(day))
+        tid(ui.button("Today", icon="today", on_click=lambda: ui.run_javascript(TO_TODAY % "smooth")).props("rounded").classes("back"), "back-today")
 
     def draw_day(self, day, sessions, extra, w):
         v = self.v

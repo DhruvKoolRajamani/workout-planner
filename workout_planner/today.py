@@ -1,12 +1,13 @@
 """The Today page: draws what dashboard.build() worked out. Rings and bars are plain SVG and HTML, charts are ECharts."""
 from datetime import timedelta
-from math import pi
+from html import escape
+from math import cos, pi, sin
 from urllib.parse import quote
 
 from nicegui import ui
 
 from . import actions as do
-from . import dashboard, recovery, shortcut
+from . import dashboard, progress, recovery, shortcut
 
 INK, SOFT, GRID, CARD = "#E6EAF2", "#94A3B8", "#232A38", "#151A23"
 STATUS = {"good": "#10B981", "warn": "#F59E0B", "bad": "#EF4444", "fresh": "#3B82F6", "info": "#0891B2", "idle": "#64748B"}
@@ -33,6 +34,14 @@ body.body--dark,.body--dark .q-page-container{background:#0B0E14;color:#E6EAF2}
 .gauge .arc{transition:stroke-dashoffset .8s ease}
 .state{display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:600;line-height:1.3}
 .state::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--c);flex:none}
+.dials{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+.dial{display:flex;align-items:center;gap:14px}.dial svg{width:76px;flex:none;height:auto}.dial>div{min-width:0}
+.head{font-size:16px;font-weight:600;margin:12px 0 0;line-height:1.3}
+.sports{display:grid;grid-template-columns:repeat(var(--n),minmax(0,1fr));grid-template-rows:auto auto;grid-auto-flow:column;gap:12px}
+.meter{display:flex;gap:20px;align-items:center;margin:8px 0 4px}.meter svg{width:190px;max-width:46%;flex:none;height:auto}
+.facts{display:grid;gap:6px;font-size:13px;min-width:0}.facts b{font-weight:600}.facts .soft{display:block}
+.road{position:relative;height:10px;border-radius:5px;background:#232A38;margin:34px 0 30px}.road i{position:absolute;top:0;height:10px;border-radius:5px}
+.road span{position:absolute;transform:translateX(-50%);font-size:12px;white-space:nowrap}.road em{position:absolute;top:-5px;width:3px;height:20px;border-radius:2px;transform:translateX(-50%)}
 .vitals{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
 .more{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
 .big{font-size:28px;font-weight:600;line-height:1.1}.big small{font-size:13px;font-weight:400;color:#94A3B8}
@@ -40,9 +49,9 @@ body.body--dark,.body--dark .q-page-container{background:#0B0E14;color:#E6EAF2}
 .keys{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12px;color:#94A3B8}
 .keys span::before{content:"";display:inline-block;width:10px;height:10px;border-radius:3px;background:var(--c);margin-right:6px;vertical-align:-1px}
 .pill{display:flex;gap:10px;align-items:center;border:1px solid #EF444466;background:#EF44441A;border-radius:999px;padding:8px 16px;font-size:14px;line-height:1.35}
-@media(max-width:1000px){.vitals{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media(max-width:800px){.more{grid-template-columns:minmax(0,1fr)}}
-@media(max-width:480px){.q-tab{padding:0 2px!important;flex:1 1 0;min-width:0}.q-tab__label{font-size:11px}.q-tab__icon{font-size:20px}.rings,.vitals{gap:8px}.gauge,.tile{padding:12px 10px}.pill{border-radius:16px}}
+@media(max-width:1000px){.vitals,.dials{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:800px){.more,.sports{grid-template-columns:minmax(0,1fr)}.sports{grid-auto-flow:row}}
+@media(max-width:480px){.q-tab{padding:0 2px!important;flex:1 1 0;min-width:0}.q-tab__label{font-size:11px}.q-tab__icon{font-size:20px}.rings,.vitals,.dials{gap:8px}.dial{flex-direction:column;text-align:center;gap:4px}.dial .state{text-align:left}.meter{gap:12px}.gauge,.tile{padding:12px 10px}.pill{border-radius:16px}}
 @media(prefers-reduced-motion:reduce){.gauge .arc{transition:none}}
 """
 # Rows without a value are left out; "Form zone" bands and the like never get a row.
@@ -50,6 +59,12 @@ TIP = """p => { const r = p.filter(x => x.value != null && x.value !== '-'); if 
   return '<b>' + r[0].axisValueLabel + '</b>' + r.map(x => '<br>' + x.marker + x.seriesName + ' <b>' + Math.round(x.value * 10) / 10 + '</b>').join('') }"""
 HOURS = """p => { const r = p.filter(x => x.value != null); if (!r.length) return ''; const t = m => Math.floor(m / 60) + ' h ' + Math.round(m % 60) + ' min';
   return '<b>' + r[0].axisValueLabel + '</b>' + r.map(x => '<br>' + x.marker + x.seriesName + ' <b>' + t(x.value * 60) + '</b>').join('') }"""
+
+
+CLOCK = "v => Math.floor(v / 60) + ':' + String(Math.round(v % 60)).padStart(2, '0')"
+PACE = "p => '<b>' + p[0].axisValueLabel + '</b><br>' + p[0].marker + p[0].seriesName + ' <b>' + (" + CLOCK + ")(p[0].value) + ' per mile</b>'"
+DAY = "v => new Date(v).toLocaleDateString('en-US', {month: 'short', day: 'numeric'})"
+DOT = "p => p.value[2]"
 
 
 def short(d):
@@ -211,6 +226,133 @@ def draw_feel(page):
         ui.label(" ".join(about)).classes("soft")
 
 
+def arc(value, unit, share, color, tick=None, size=34):
+    """Half a dial. tick: where the goal sits on it."""
+    around = pi * 80
+    spot = ""
+    if tick is not None:
+        a = pi * (1 - tick)
+        x, y = cos(a), -sin(a)
+        spot = f'<line x1="{100 + 70 * x:.1f}" y1="{96 + 70 * y:.1f}" x2="{100 + 92 * x:.1f}" y2="{96 + 92 * y:.1f}" stroke="{INK}" stroke-width="3" stroke-linecap="round"/>'
+    half = "M20 96 A80 80 0 0 1 180 96"
+    return f'''<svg viewBox="0 0 200 112" role="img" aria-label="{value} {unit}"><path d="{half}" fill="none" stroke="{GRID}" stroke-width="12" stroke-linecap="round"/>
+<path class="arc" d="{half}" fill="none" stroke="{color}" stroke-width="12" stroke-linecap="round" stroke-dasharray="{around:.1f}" stroke-dashoffset="{around * (1 - share):.1f}" opacity="{1 if share else 0}"/>{spot}
+<text x="100" y="82" text-anchor="middle" fill="{INK}" font-size="{size}" font-weight="600">{value}</text><text x="100" y="104" text-anchor="middle" fill="{SOFT}" font-size="13">{unit}</text></svg>'''
+
+
+def draw_dials(d):
+    with ui.element("div").classes("dials"):
+        for x in d.dials:
+            name = x.title.lower().replace(" ", "-")
+            html(f'''<div class="tile dial" data-testid="dial-{name}" style="height:100%">{arc(x.value, "", x.share, STATUS[x.state], size=56)}
+<div><h2>{x.title}</h2><span class="state" style="--c:{STATUS[x.state]}">{x.word}</span><div class="soft">{x.note}</div></div></div>''')
+
+
+# ---------- progress ----------
+
+def clock(seconds):
+    s = round(seconds)
+    return f"{s // 3600}:{s % 3600 // 60:02}:{s % 60:02}" if s >= 3600 else f"{s // 60}:{s % 60:02}"
+
+
+def pace(speed):
+    return clock(progress.MILE / speed)
+
+
+def draw_race(r):
+    """Where the race would end today, on a line from the fastest to the slowest likely time."""
+    spots = [r.best, r.worst, *([r.target] if r.target else [])]
+    low, high = min(spots), max(spots)
+    edge = (high - low) * 0.12
+    at = lambda x: 100 * (high + edge - x) / (high - low + 2 * edge)          # faster is further right
+    with ui.element("section").classes("tile").props('data-testid="race"'):
+        html(f'''<h2>{escape(r.name)}</h2><div class="soft">{r.day:%B} {r.day.day}, in {r.days} days</div>
+<div style="display:flex;flex-wrap:wrap;gap:4px 24px;align-items:baseline;margin-top:8px"><div class="big">{clock(r.likely)} <small>if you raced today</small></div>
+<span class="state" style="--c:{STATUS[r.state]}">{r.word}</span></div>
+<div class="road"><i style="left:{at(r.worst):.1f}%;right:{100 - at(r.best):.1f}%;background:{RUN}88"></i><em style="left:{at(r.likely):.1f}%;background:{INK}"></em>
+<span class="soft" style="left:{at(r.worst):.1f}%;top:16px">{clock(r.worst)}</span><span class="soft" style="left:{at(r.best):.1f}%;top:16px">{clock(r.best)}</span>''' + (
+            f'<em style="left:{at(r.target):.1f}%;background:{STATUS["good"]}"></em><span style="left:{at(r.target):.1f}%;top:-26px">Target {clock(r.target)}</span>' if r.target else "") + "</div>")
+        need = f" The target needs a threshold pace of about {pace(r.need)} per mile." if r.need else ""
+        ui.label(f"Estimated from your threshold pace and what recreational runners hold for this distance. It assumes the long runs are done.{need}").classes("soft")
+
+
+def months(points):
+    """Labels for a line over a year."""
+    return [short(p.day) for p in points]
+
+
+def draw_threshold(s, run):
+    color, name, unit = (RUN, "Threshold pace", "min per mile") if run else (RIDE, "Cycling eFTP", "W")
+    show = pace if run else lambda x: f"{x:.0f}"
+    with ui.element("section").classes("tile").props(f'data-testid="threshold-{"run" if run else "ride"}"'):
+        html(f"<h2>{name}</h2>")
+        if not s.now:
+            return ui.label("No estimate yet. It needs a few hard efforts of 3 to 30 minutes.").classes("soft")
+        top = max(s.best, s.goal or 0, s.setting or 0)
+        low = s.low - 0.15 * (top - s.low or 0.1 * top)
+        share = lambda x: max(0.02, min(1, (x - low) / (top - low)))
+        mark_at = s.goal or s.setting
+        by = "" if s.before is None else f"{abs(progress.MILE / s.now - progress.MILE / s.before):.0f} s per mile {'faster' if s.now >= s.before else 'slower'} than 3 months ago" if run else f"{s.now - s.before:+.0f} W against 3 months ago"
+        facts = [f'<div><b>{show(s.best)}</b> <span class="soft" style="display:inline">best in a year</span></div>']
+        facts += [f'<div><b>{show(s.goal)}</b> <span class="soft" style="display:inline">for your race target (white mark)</span></div>'] if s.goal else []
+        facts += [f'<div><b>{show(s.setting)}</b> <span class="soft" style="display:inline">your zones use this{"" if s.goal else " (white mark)"}</span></div>'] if s.setting else []
+        html(f'''<div class="meter">{arc(show(s.now), unit, share(s.now), color, share(mark_at) if mark_at else None)}
+<div class="facts"><div><span class="state" style="--c:{STATUS[s.state]}">{s.word}</span><span class="soft">{by}</span></div>{"".join(facts)}</div></div>''')
+        value = (lambda x: round(progress.MILE / x, 1)) if run else (lambda x: round(x))
+        o = base(months(s.history), tip=PACE if run else TIP)
+        seen = [value(p.value) for p in s.history] + ([value(s.setting)] if s.setting else [])
+        step = 15 if run else 10
+        o["yAxis"] = axis(min=min(seen) // step * step, max=-(-max(seen) // step) * step, **({"inverse": True} if run else {}))
+        o["yAxis"]["splitNumber"] = 4
+        if run:
+            o["yAxis"]["axisLabel"][":formatter"] = CLOCK
+        o["series"] = [line(name, color, [value(p.value) for p in s.history], areaStyle=None)]
+        if s.setting:
+            o["series"][0]["markLine"] = mark(value(s.setting), "Zones")
+            o["series"][0]["markLine"]["label"]["position"] = "insideStartTop"
+        chart(o, 170, "threshold-run" if run else "threshold-ride")
+        ui.label("Best evidence of the 90 days before each point, Strava runs included. Up is faster." if run
+                 else "Intervals.icu's estimate from your hard efforts. Without one it slides slowly, so a drop can also mean no recent hard ride.").classes("soft")
+
+
+def draw_easy(s, run):
+    color = RUN if run else RIDE
+    at = f"{pace(s.reference)} per mile" if run and s.reference else f"{s.reference:.0f} W" if s.reference else ""
+    with ui.element("section").classes("tile").props(f'data-testid="easy-{"run" if run else "ride"}"'):
+        html(f'<h2>Heart rate at an easy {"pace" if run else "power"}</h2>')
+        if not s.easy:
+            return ui.label("No session yet with heart rate and at least 12 easy minutes. Sessions that reach Intervals.icu through Strava cannot be read.").classes("soft")
+        slope = "" if s.easy_slope is None else f"{s.easy_slope:+.1f} bpm a month"
+        html(f'''<div style="display:flex;flex-wrap:wrap;gap:2px 20px;align-items:baseline;margin:6px 0 2px"><div class="big">{s.easy_now:.0f} <small>bpm at {at}</small></div>
+<span class="state" style="--c:{STATUS[s.easy_state]}">{s.easy_word}</span><span class="soft">{slope}</span></div>''')
+        o = base([], tip=TIP)
+        o["xAxis"] = {"type": "time", "axisLine": {"lineStyle": {"color": GRID}}, "axisTick": {"show": False}, "splitLine": {"show": False},
+                      "minInterval": 7 * 864e5, "axisLabel": {"color": SOFT, "fontSize": 11, "hideOverlap": True, ":formatter": DAY}}
+        o["tooltip"].update({"trigger": "item", ":formatter": DOT})
+        o["yAxis"] = axis(scale=True, minInterval=5)
+        o["series"] = [{"name": "Session", "type": "scatter", "symbolSize": 10, "itemStyle": {"color": color, "borderColor": CARD, "borderWidth": 2},
+                        "data": [[str(p.day), round(p.hr), f"{short(p.day)}: <b>{p.hr:.0f} bpm</b><br>recorded {p.raw:.0f} bpm at {pace(p.work) + ' per mile' if run else f'{p.work:.0f} W'}<br>{p.minutes} easy min"] for p in s.easy]}]
+        if s.easy_line:
+            o["series"].append({**line("Trend", INK, [[str(s.easy[0].day), round(s.easy_line[0], 1)], [str(s.easy[-1].day), round(s.easy_line[1], 1)]], silent=True), "lineStyle": {"width": 2, "type": "dashed", "color": SOFT}})
+        chart(o, 170, "easy-run" if run else "easy-ride")
+        drift = "" if s.drift is None else f" Last long one, {short(s.drift_day)}: {s.drift:.0f}% drift from first to second half{', steady' if s.drift < 5 else ', above the 5% of a well-built base'}."
+        ui.label(f"Each dot is a session, converted to the same {'pace' if run else 'power'}. Lower means fitter; heat, poor sleep and fatigue raise it.{drift}").classes("soft")
+
+
+def draw_progress(d):
+    p = d.progress
+    if not (p.run or p.ride or p.race):
+        return
+    html('<div class="head">Progress</div>')
+    if p.race:
+        draw_race(p.race)
+    both = [(s, run) for s, run in ((p.run, True), (p.ride, False)) if s]
+    with ui.element("div").classes("sports").style(f"--n:{len(both) or 1}"):
+        for s, run in both:
+            draw_threshold(s, run)
+            draw_easy(s, run)
+
+
 def draw_sleep(page):
     h, day = page.v.health, page.v.health_day
     with ui.element("section").classes("tile flex flex-col gap-1").props('data-testid="vital-sleep"'):
@@ -309,6 +451,7 @@ def draw(page):
             ring("Recovery", d.recovery, "recovery")
             ring("Strain", d.strain, "strain")
             ring("Form", d.form, "form")
+        draw_dials(d)
         draw_feel(page)
         with ui.element("section").classes("tile flex flex-row flex-wrap items-center justify-between gap-2").props('data-testid="today-plan"'):
             here = [s for s in v.sessions if s.day == v.today and s.kind != "rest"]
@@ -337,6 +480,8 @@ def draw(page):
             fit = {x.day: x.fitness for x in d.days}
             rise = [(x.day, x.fitness - w if x.fitness is not None and (w := fit.get(x.day - timedelta(7))) is not None else None) for x in month]
             tile("Fitness ramp", d.ramp, "ramp", rise, FITNESS, 1, "+")
+        draw_progress(d)
+        html('<div class="head">Load, zones and sleep</div>')
         with ui.element("div").classes("more"):
             draw_more(d)
         draw_table(d)

@@ -244,6 +244,17 @@ class Checked(Frozen):
     text: str
 
 
+class Steady(Frozen):
+    """The easy minutes of one activity, averaged. minutes 0: looked at, nothing usable."""
+    day: Date
+    sport: Literal["Run", "Ride"]
+    minutes: int = 0
+    hr: Num = 0
+    work: Num = 0                               # m/s on the flat, or W
+    rest: Num = 0                               # resting heart rate around that day
+    drift: Num | None = None                    # % less effort per beat in the second half
+
+
 class GymLoad(Frozen):
     """One finished gym session, by how hard it was instead of by heart rate alone."""
     day: Date
@@ -318,6 +329,7 @@ class State(Record):
     tuned: Keyed[Tuned] = {}                    # by day
     checked: Checked | None = None
     pushed: Keyed[Pushed] = {}
+    efforts: Keyed[Steady] = {}                 # by activity: its easy minutes, worked out once
     linked: Keyed[Date] = {}                    # planned gym sessions moved to the day their results were logged: where they were
     health: Keyed[HealthDay] = {}
     health_key: str | None = None               # digest of the key on the athlete's phone
@@ -531,6 +543,23 @@ class NewEvent(Frozen):
     category: Literal["WORKOUT"] = "WORKOUT"
 
 
+class Model(Remote):
+    type: str | None = None
+    criticalSpeed: Num | None = None
+    r2: Num | None = None
+
+
+class Curve(Remote):
+    """The best efforts of a period."""
+    end_date_local: str
+    paceModels: list[Model] | None = None
+
+
+class SportInfo(Remote):
+    type: str | None = None
+    eftp: Num | None = None
+
+
 class RawActivity(Remote):
     id: int | str
     start_date_local: str
@@ -541,6 +570,8 @@ class RawActivity(Remote):
     moving_time: Num | None = None
     icu_training_load: Num | None = None
     average_heartrate: Num | None = None
+    average_speed: Num | None = None
+    gap: Num | None = None                      # grade adjusted speed
     icu_rpe: Num | None = None                  # 1 to 10
     icu_average_watts: Num | None = None
     icu_hr_zone_times: list[Num] | None = None  # seconds
@@ -556,6 +587,7 @@ class Wellness(Remote):
     hrvSDNN: Num | None = None
     restingHR: Num | None = None
     vo2max: Num | None = None
+    sportInfo: list[SportInfo] | None = None
 
 
 class CategoryLoad(Remote):
@@ -745,6 +777,72 @@ class DashWeek(Frozen):
     target: Num | None                          # of running and riding together
 
 
+class Dial(Frozen):
+    """One number of the status row."""
+    title: str
+    value: str
+    share: Num                                  # 0 to 1 of the dial
+    state: Status
+    word: str
+    note: str = ""
+
+
+class Point(Frozen):
+    day: Date
+    value: Num
+
+
+class EasyPoint(Frozen):
+    day: Date
+    hr: Num                                     # at the reference effort
+    raw: Num                                    # as recorded
+    work: Num
+    minutes: int
+
+
+class SportProgress(Frozen):
+    """Threshold in m/s or W, and heart rate at one easy effort."""
+    now: Num | None
+    before: Num | None                          # about three months ago
+    change: Num | None                          # %
+    state: Status
+    word: str
+    low: Num | None
+    best: Num | None
+    setting: Num | None                         # what Intervals.icu works out the zones from
+    goal: Num | None                            # what the race target needs
+    history: list[Point]
+    reference: Num | None
+    easy: list[EasyPoint]
+    easy_now: Num | None
+    easy_slope: Num | None                      # beats per 30 days
+    easy_line: list[Num]
+    easy_state: Status
+    easy_word: str
+    drift: Num | None
+    drift_day: Date | None
+
+
+class RaceOutlook(Frozen):
+    """Times in seconds."""
+    name: str
+    day: Date
+    days: int
+    target: Num | None
+    likely: int
+    best: int
+    worst: int
+    need: Num | None                            # threshold in m/s for the target
+    state: Status
+    word: str
+
+
+class Progress(Frozen):
+    run: SportProgress | None = None
+    ride: SportProgress | None = None
+    race: RaceOutlook | None = None
+
+
 class Dashboard(Frozen):
     recovery: Ring
     strain: Ring
@@ -759,6 +857,8 @@ class Dashboard(Frozen):
     resting_hr: Vital
     hrv: Vital
     ramp: Vital
+    dials: list[Dial] = []
+    progress: Progress = Progress()
 
 
 class View(Frozen):

@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from . import library as lib
-from . import dashboard, health, planner, recovery, state as st, weather
+from . import dashboard, health, planner, progress, recovery, state as st, weather
 from .adapt import _monday, adapt, apply_sickness, cap_growth, spacing
 from .client import Intervals
 from .config import athlete_config, athlete_today, credentials, default_athlete
@@ -50,6 +50,21 @@ def completed_load(client, first, last):
     return {d: sum(w.training_load or 0 for w in r) for d, r in zip(days, rows)}
 
 
+_long = {}                                      # {athlete: (what it was read for, curves, wellness)}
+
+
+def long_view(client, athlete, today, recent):
+    """A year of thresholds. Read again each day and after each new activity. Progress is an extra, so the page works without it."""
+    mark = today, max((str(a.id) for a in recent), default=None), len(recent)
+    if athlete not in _long or _long[athlete][0] != mark:
+        try:
+            _long[athlete] = mark, client.pace_curves(progress.threshold_windows(today)), client.wellness(today - timedelta(370), today)
+        except Exception as e:
+            print(f"no long-term progress ({type(e).__name__}: {e})")
+            return _long[athlete][1:] if athlete in _long else ([], [])
+    return _long[athlete][1:]
+
+
 class App:
     def __init__(self, athlete=None):
         self.athlete = athlete or default_athlete()
@@ -70,6 +85,7 @@ class App:
         sports = self.client.sport_settings()
         run = next((s for s in sports if "Run" in s.types), SportSettings(types=[]))
         self.can_run = bool(run.threshold_pace)
+        self.thresholds = {"Run": run.threshold_pace, "Ride": next((s.ftp for s in sports if "Ride" in s.types), None)}
         self.speed = lib.Speed(run.threshold_pace or 2.7)       # without a pace no run is ever planned
         zones = run.hr_zones or []
         self.speed.easy_hr = zones[1] if len(zones) > 1 else None
@@ -223,9 +239,16 @@ class App:
         planned = lambda day, lifting: sum(lifting(s) if s.workout.kind.startswith("gym_") else s.workout.load for s in sessions if s.day == day)
         days = [self.today + timedelta(n) for n in range(1, (self.until - self.today).days + 1)]
         recorded = self.actual.get(self.today, 0)
-        return dashboard.build(self.today, self.wellness, self.state.health, recorded + recovery.unseen(self.gym, self.state.impromptu).get(self.today, 0), recorded,
+        d = dashboard.build(self.today, self.wellness, self.state.health, recorded + recovery.unseen(self.gym, self.state.impromptu).get(self.today, 0), recorded,
                                planned(self.today, lambda s: recovery.usual_gym(self.gym, s.workout.kind[4:])), {d: planned(d, lambda s: gym) for d in days},
                                self.past_weeks, self.season.targets, self.recent)
+        vo2 = {r.id: r.vo2max for r in self.wellness if r.vo2max}
+        return d.model_copy(update={"dials": dashboard.dials(d, self.today, planned(self.today, lambda s: recovery.usual_gym(self.gym, s.workout.kind[4:])), vo2),
+                                    "progress": self.progress()})
+
+    def progress(self):
+        curves, year = long_view(self.client, self.athlete, self.today, self.recent)
+        return progress.build(self.today, curves, year, self.thresholds, self.state.efforts.values(), planner.read_races(self.events, self.today, self.state.settings.goal, self.state.settings.race_day))
 
     def rest(self, day, reason, sessions=None):
         races = [r.day for r in planner.read_races(self.events, self.today)]

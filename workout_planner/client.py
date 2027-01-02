@@ -2,7 +2,7 @@ import time
 
 import requests
 
-from .models import Event, LoadSummary, Profile, RawActivity, SportSettings, Wellness
+from .models import Curve, Event, LoadSummary, Profile, RawActivity, SportSettings, Wellness
 
 BASE = "https://intervals.icu/api/v1"
 
@@ -18,9 +18,9 @@ class Intervals:
             self.http.auth = ("API_KEY", secret)
         self.http.headers["User-Agent"] = "Mozilla/5.0 workout-planner/0.1"
 
-    def _call(self, method, path, **kw):
+    def _call(self, method, path, whole=False, **kw):
         for attempt in range(4):
-            r = self.http.request(method, BASE + self.path + path, timeout=60, **kw)
+            r = self.http.request(method, BASE + ("" if whole else self.path) + path, timeout=60, **kw)
             # A 5xx on POST may have been applied, so only 429 is retried for writes.
             if r.status_code == 429 or (method == "GET" and r.status_code >= 500):
                 if attempt < 3:
@@ -49,6 +49,16 @@ class Intervals:
 
     def summary(self, start, end):
         return self._many(LoadSummary, "/athlete-summary", start=start, end=end)
+
+    def pace_curves(self, windows):
+        """Best running efforts of each (first, last) period, Strava runs included."""
+        found = self._call("GET", "/pace-curves", params={"type": "Run", "curves": ",".join(f"r.{a}.{b}" for a, b in windows)})
+        return [Curve(**c) for c in (found or {}).get("list") or []]
+
+    def streams(self, activity):
+        """{kind: values} second by second, for one activity."""
+        r = self._call("GET", f"/activity/{activity}/streams", whole=True, params={"types": "time,heartrate,velocity_smooth,watts"})
+        return {s["type"]: s.get("data") or [] for s in r or []}
 
     def sport_settings(self):
         return self._many(SportSettings, "/sport-settings")

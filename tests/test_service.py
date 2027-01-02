@@ -1,4 +1,5 @@
 from asyncio import sleep as real_sleep
+from datetime import date
 from types import SimpleNamespace
 
 import pytest
@@ -9,7 +10,7 @@ from fastapi.testclient import TestClient
 from workout_planner import actions as do
 from workout_planner import config, service, signin
 from workout_planner import state as st
-from workout_planner.models import Env, Event, RawActivity
+from workout_planner.models import Env, Event, RawActivity, SportSettings, Wellness
 
 ENV = Env(wp_session_secret="s" * 32)
 
@@ -70,6 +71,7 @@ def test_a_new_athlete_starts_empty_and_an_existing_one_is_kept(client):
 
 def test_two_athletes_never_see_each_other(client, monkeypatch):
     seen = []
+    monkeypatch.setattr(service, "study_soon", lambda *a: None)
     monkeypatch.setattr(service, "App", lambda athlete: seen.append(athlete) or athlete)
     monkeypatch.setattr(do, "view", lambda app: {"of": app})
     client.post("/login", data=ME)
@@ -246,3 +248,27 @@ def test_own_values_win_over_the_shared_ones(tmp_path):
     (tmp_path / "config.local.toml").write_text('[web]\ndomain = "a.duckdns.org"\n')
     own = config.load_config(tmp_path / "config.toml")
     assert own.web.domain == "a.duckdns.org" and own.web.port == plain.web.port and own.days == plain.days
+
+
+def test_easy_minutes_are_read_once_and_kept(client, monkeypatch):
+    client.post("/login", data=ME)
+    asked = []
+
+    class Fake:
+        def __init__(self, *a): pass
+        def sport_settings(self): return [SportSettings(types=["Run"], threshold_pace=3.0)]
+        def wellness(self, *a): return [Wellness(id=date.today(), restingHR=50)]
+        def activities(self, *a):
+            return [RawActivity(id=f"i{n}", type="Run", start_date_local=f"{date.today()}T0{n}:00:00", average_heartrate=150) for n in (1, 2)]
+
+        def streams(self, activity):
+            asked.append(activity)
+            if activity == "i2":
+                raise RuntimeError("GET /activity/i2/streams: HTTP 404")
+            return {"time": list(range(3600)), "heartrate": [150] * 3600, "velocity_smooth": [2.4] * 3600}
+    monkeypatch.setattr(service, "Intervals", Fake)
+    service.study("i1")
+    kept = st.load("i1").efforts
+    assert kept["i1"].hr == 150 and kept["i1"].rest == 50 and kept["i2"].minutes == 0
+    service.study("i1")
+    assert sorted(asked) == ["i1", "i2"]

@@ -28,21 +28,34 @@ The first page: how recovered you are, what to do about it, and the trends behin
   It is a morning score and hardly moves during the day.
 - **Strain**: today's load against today's plan, gym counted by effort.
 - **Form**: fitness minus fatigue, in the zones Intervals.icu uses. Strain and form follow as your workouts reach Intervals.icu.
+- **Four dials**: the load planned for today, this week against its target, fitness, and VO2 max as your watch estimates it.
 - **How do you feel?** A check-in for the morning and, from 5 pm, one for the evening. Both steer the plan; see [Rules](#rules).
 - **Today's training** also says what the last check after a sync did, and why. *Keep as planned* takes a harder session back.
 - **Below that**: fitness, fatigue, form and HRV over 30 to 90 days with a forecast from the plan; resting heart rate, HRV, sleep and fitness ramp; load per day coloured by recovery; load per week
   against the target; time in heart rate zones; 14 nights of sleep; and the numbers as a table.
+- **Progress**: see below.
 - A warning shows when resting heart rate is more than 5 above average while form is below -25.
 
 ![Evening check-in: tired tonight after a fresh morning, and what that means](docs/evening.png)
 
 *The evening check-in is read against the morning's. Here, one without training in between.*
 
+![Progress section: race outlook, threshold pace, cycling eFTP, and heart rate at an easy pace and power](docs/progress.png)
+
+*Progress over months, from invented data.*
+
+- **Race outlook**: the next running race with a target time, if you raced it today. It takes your threshold pace and the share of it recreational runners hold: 97 to 101% for 10 km, 92 to 96% for a half and 81 to 89% for a marathon.
+  The marathon range follows [Smyth 2020](https://pmc.ncbi.nlm.nih.gov/articles/PMC7664951), where the average was 85% with a wide spread; the other two are estimates.
+- **Threshold pace**: the critical speed Intervals.icu fits to your best efforts of 90 days, every two weeks for a year. Runs from Strava count too.
+- **Cycling eFTP**: what Intervals.icu keeps for each day.
+- **Heart rate at an easy pace or power**: each session's easy minutes after a 10 minute warm-up, converted to one effort, so a slower day does not look like a fitter one. It needs 12 such minutes and a recording Intervals.icu may share, which
+  leaves out activities from Strava. A trend shows after 6 sessions over 3 weeks, and only if it is clearer than the spread between sessions. Drift compares the two halves of sessions with 40 easy minutes.
+
 ### Plan
 
 ![Plan tab: one card per day with weather, sessions and buttons to change them](docs/plan.png)
 
-This week and the next, a card per day with the weather and your form going in. *Change* swaps a session for another, moves or skips it; the bed clears a day and the plus adds something.
+Opens on today; scroll up for earlier days, back to the start of last week, and press *Today* to come back. A card per day with the weather and your form going in. *Change* swaps a session for another, moves or skips it; the bed clears a day and the plus adds something.
 Finished workouts show what you did. Tuesday's run here was made harder after a good night. *Next week* generates the following week, *Refresh week* re-plans the rest of this one, and nothing reaches your
 calendar before you press *Upload* the first time.
 

@@ -8,6 +8,7 @@ import json
 import secrets
 import threading
 import time
+from datetime import timedelta
 from hashlib import sha256
 from typing import Annotated, Any
 from urllib.parse import parse_qs
@@ -21,11 +22,11 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.sessions import SessionMiddleware
 
 from . import actions as do
-from . import health, shortcut, signin, state, tls
+from . import health, progress, shortcut, signin, state, tls
 from .app import App
 from .client import Intervals
 from .config import ROOT, athlete_config, athlete_today, credentials, load_config, login, read_env
-from .models import Entry, Feel, Frozen, GymDay, SignInAttempt, SignUp
+from .models import Entry, Feel, Frozen, GymDay, SignInAttempt, SignUp, Steady
 from .state import locked
 
 
@@ -80,7 +81,63 @@ def view(athlete, max_age=300):
     kept = _cache.get(athlete)
     if not kept or kept.mark != mark or now - kept.at > max_age:
         kept = _cache[athlete] = Kept(data=read(athlete, do.view), mark=mark, at=now)
+        study_soon(athlete, kept.data)
     return kept.data
+
+
+# ---------- heart rate at an easy effort ----------
+
+_studied = {}
+
+
+def study_soon(athlete, v):
+    """Work out the easy minutes of new activities in the background. Each needs its own download, so the page does not wait."""
+    mark = v.today, v.dash.zones_of, tuple(sorted(str(a.id) for a in [*v.unplanned, *(c.done for c in v.sessions if c.done)]))
+    if _studied.get(athlete) != mark:
+        _studied[athlete] = mark
+        threading.Thread(target=study, args=(athlete,), daemon=True).start()
+
+
+def study(athlete, most=150):
+    """Newest first. Activities that came through Strava cannot be read, which Intervals.icu decides."""
+    try:
+        who, now = Intervals(*credentials(athlete)), state.current(athlete)
+        today = athlete_today(athlete_config(now.settings))
+        sport_of = {t: s for s, types in progress.SPORTS.items() for t in types}
+        new = [a for a in reversed(sorted(who.activities(today - timedelta(progress.SHOWN), today), key=lambda a: a.start_date_local))
+               if a.type in sport_of and a.average_heartrate and str(a.id) not in now.efforts][:most]
+        if not new:
+            return
+        settings = who.sport_settings()
+        limit = {s: next((getattr(x, f) for x in settings if s in x.types), None) for s, f in (("Run", "threshold_pace"), ("Ride", "ftp"))}
+        rows = health.fill(who.wellness(today - timedelta(progress.SHOWN), today), now.health)
+        resting = {r.id: r.restingHR for r in rows if r.restingHR}
+        found = {}
+        for a in new:
+            day, sport = progress.date.fromisoformat(a.start_date_local[:10]), sport_of[a.type]
+            near = [v for n in range(-7, 8) if (v := resting.get(day + timedelta(n)))] or list(resting.values())
+            if not near:
+                continue                        # without a resting heart rate sessions cannot be compared
+            hills = min(1.3, max(0.8, a.gap / a.average_speed)) if sport == "Run" and a.gap and a.average_speed else 1
+            if not limit[sport]:
+                continue
+            try:
+                got = progress.steady(who.streams(a.id), sport, limit[sport], hills)
+            except RuntimeError as e:
+                if "HTTP 4" not in str(e):
+                    raise
+                got = None                      # this one has no recording to read
+            found[str(a.id)] = Steady(day=day, sport=sport, rest=round(sum(near) / len(near), 1), **(got or {}))
+        if not found:
+            return
+        with locked(athlete):
+            s = state.load(athlete)
+            old = str(today - timedelta(400))
+            s.efforts = {k: v for k, v in s.efforts.items() if str(v.day) > old} | found
+            state.save(athlete, s)
+    except (Exception, SystemExit) as e:
+        _studied.pop(athlete, None)             # try again with the next look at Intervals.icu
+        print(f"{athlete}: easy minutes not read ({type(e).__name__}: {e})")
 
 
 # ---------- after a sync ----------
