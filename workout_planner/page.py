@@ -373,6 +373,7 @@ class Page:
                     tid(ui.button(icon="hotel", on_click=lambda: self.do(do.rest_day, day)).props(f'flat round aria-label="Make {nice(day)} a rest day"'), f"rest-{day}")
                 if v.today <= day:
                     tid(ui.button(icon="add", on_click=lambda: self.choose(day)).props(f'flat round aria-label="Add a session on {nice(day)}"'), f"add-{day}")
+            out, sessions = [s for s in sessions if s.kind == "rest"], [s for s in sessions if s.kind != "rest"]
             if r := v.rests.get(day):
                 with tid(ui.column().classes("session gap-1 mt-2"), f"restday-{day}"):
                     with ui.row().classes("w-full items-center no-wrap gap-2"):
@@ -381,6 +382,15 @@ class Page:
                         if day >= v.today:
                             tid(ui.button("Train anyway", on_click=lambda: self.do(do.train_anyway, day)).props("flat dense no-caps"), f"train-{day}")
                     ui.label(f"Why: {r.why}. {r.about}").classes("muted words")
+                    self.draw_left_out(day, out)
+            elif out:                                # one card, however many sessions were skipped
+                full = not sessions and not extra and not v.actual.get(day)
+                with tid(ui.column().classes("session gap-1 mt-2"), f"left-out-{day}"):
+                    if full:
+                        with ui.row().classes("w-full items-center no-wrap gap-2"):
+                            ui.icon("hotel").classes("text-xl")
+                            ui.label("Full rest day").classes("grow")
+                    self.draw_left_out(day, out)
             elif not sessions and not extra:
                 ui.label("Full rest day" if day.weekday() == v.settings.days.rest else "Nothing planned").classes("muted")
             for s in sessions:
@@ -390,16 +400,22 @@ class Page:
                     ui.label(a.name)
                     self.draw_done(a)
 
+    def draw_left_out(self, day, out):
+        for s in out:
+            with ui.row().classes("w-full items-center justify-between no-wrap gap-2"):
+                ui.label(f"{'Skipped' if s.chosen else 'Left out'}: {'extra session' if s.slot.startswith('extra') else s.slot}").classes("muted")
+                if day >= self.v.today:
+                    tid(ui.button("Change", on_click=lambda s=s: self.change(s)).props("flat dense"), f"change-{s.day}-{s.slot}")
+
     def draw_done(self, a):
         with tid(ui.row().classes("items-center gap-1 no-wrap"), f"done-{a.id}"):
             ui.icon("check_circle", color="primary")
             ui.link(did(a), f"https://intervals.icu/activities/{a.id}", new_tab=True).classes("text-sm")
 
     def draw_session(self, s):
-        rest = s.kind == "rest"
         with tid(ui.column().classes("session gap-1 mt-2"), f"session-{s.day}-{s.slot}"):
             with ui.row().classes("w-full items-center no-wrap gap-2"):
-                ui.icon("hotel" if rest else ICON.get(s.sport, "event")).classes("text-xl")
+                ui.icon(ICON.get(s.sport, "event")).classes("text-xl")
                 with ui.column().classes("gap-0 grow"):
                     ui.label(s.name)
                     facts = [f"{s.minutes} min"] if s.minutes else []
@@ -408,7 +424,7 @@ class Page:
                     facts += ["hard"] if s.hard else []
                     facts += ["your change"] if s.chosen else []
                     facts += ["logged"] if s.logged else []
-                    if facts and not rest:
+                    if facts:
                         ui.label(("Planned: " if s.done else "") + ", ".join(facts)).classes("muted")
                     if s.harder:
                         with ui.row().classes("items-center gap-1"):
@@ -418,9 +434,8 @@ class Page:
                         self.draw_done(s.done)
                 if not s.done and (s.day >= self.v.today or not s.logged):
                     tid(ui.button("Change", on_click=lambda: self.change(s)).props("flat dense"), f"change-{s.day}-{s.slot}")
-            if not rest:
-                with ui.expansion("Details").props("dense").classes("w-full"):
-                    ui.label(s.description).classes("words")
+            with ui.expansion("Details").props("dense").classes("w-full"):
+                ui.label(s.description).classes("words")
 
     def picker(self, day, submit, label, name):
         """Choose a workout and only the sizes that apply to it."""
@@ -462,7 +477,7 @@ class Page:
 
     def change(self, s):
         v, day, slot = self.v, s.day, s.slot
-        d = self.popup(f"{s.name}, {nice(day)}")
+        d = self.popup(f"{'Skipped ' + s.slot if s.kind == 'rest' else s.name}, {nice(day)}")
         with d.default_slot.children[0]:
             if day >= v.today:
                 ui.label("Do something else").classes("font-medium")

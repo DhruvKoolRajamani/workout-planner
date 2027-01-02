@@ -238,6 +238,7 @@ It runs as the user `workout-planner`, which cannot read home folders or `/mnt`,
 - Gym sessions and some sports arrive without a load. `refresh` points them out.
 - Apple Health cannot be read from Linux or from a web page; the Shortcut above sends it. What Intervals.icu has itself is used first.
 - Wahoo sends Intervals.icu workouts only, and [its API](https://cloud-api.wahooligan.com/) has no HRV, resting HR or readiness.
+- Planned gym and mobility sessions do not show among Wahoo's planned workouts: [its plan format](https://cloud-api.wahooligan.com/docs/plan-json-format.pdf) knows only biking and running. Open them in the planner or Intervals.icu.
 - Weather comes from Open-Meteo, which receives only the approximate location.
 
 ## Data
